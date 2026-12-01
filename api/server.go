@@ -8,6 +8,7 @@ import (
 	"kiro-proxy/router"
 	"kiro-proxy/store"
 	"net/http"
+	"sync"
 )
 
 type Server struct {
@@ -17,6 +18,8 @@ type Server struct {
 	credentials    *codex.CredentialManager
 	mux            *http.ServeMux
 	healthProvider ModelHealthProvider
+	// Serializes routing configuration validation, persistence, and reload.
+	routingConfigMu sync.Mutex
 }
 
 type ModelHealthProvider interface {

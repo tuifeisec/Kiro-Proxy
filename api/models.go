@@ -84,6 +84,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "model_id, base_url, api_key, endpoint 不能为空")
 			return
 		}
+		s.routingConfigMu.Lock()
+		defer s.routingConfigMu.Unlock()
 		// 校验 name 不可重复
 		if m.Name != "" {
 			if dup, _ := s.db.FindModelByName(m.Name); dup != nil {
@@ -199,6 +201,13 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "codex 模式下 model_id, refresh_token, endpoint 不能为空")
 				return
 			}
+			// 在可能刷新已存凭据的预检测前先拒绝已知的 Auto 冲突。
+			s.routingConfigMu.Lock()
+			valid := s.checkAutoModelMutation(w, id, &m)
+			s.routingConfigMu.Unlock()
+			if !valid {
+				return
+			}
 			ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 			defer cancel()
 			if err := s.refreshAndFetchCodexUsage(ctx, &m, manualCodexCredential, existing); err != nil {
@@ -210,8 +219,13 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		s.routingConfigMu.Lock()
+		defer s.routingConfigMu.Unlock()
 		if err := s.validateModelGroupConflict(m.Name, m.ModelID); err != nil {
 			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if !s.checkAutoModelMutation(w, id, &m) {
 			return
 		}
 		var updateErr error
@@ -230,6 +244,11 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, m)
 
 	case http.MethodDelete:
+		s.routingConfigMu.Lock()
+		defer s.routingConfigMu.Unlock()
+		if !s.checkAutoModelMutation(w, id, nil) {
+			return
+		}
 		if err := s.db.DeleteModel(id); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -429,7 +448,7 @@ func (s *Server) handleRefreshCodexModel(w http.ResponseWriter, r *http.Request)
 	logCodexModelInfo(&refreshed)
 	// ForceRefresh 已通过 CAS 持久化 token 字段。用量返回给调用方并单独
 	// 写入，避免并发刷新时把旧 token 一起写回。
-	s.router.Reload()
+	s.reloadRoutingConfig()
 	refreshed.APIKey = maskKey(refreshed.APIKey)
 	refreshed.RefreshToken = maskKey(refreshed.RefreshToken)
 	writeOK(w, refreshed)

@@ -25,6 +25,8 @@ func (s *Server) handleModelGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		group.Name = strings.TrimSpace(group.Name)
+		s.routingConfigMu.Lock()
+		defer s.routingConfigMu.Unlock()
 		if err := s.validateModelGroupName(group.Name, ""); err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -81,6 +83,8 @@ func (s *Server) handleModelGroup(w http.ResponseWriter, r *http.Request) {
 		}
 		group.ID = id
 		group.Name = strings.TrimSpace(group.Name)
+		s.routingConfigMu.Lock()
+		defer s.routingConfigMu.Unlock()
 		if err := s.validateModelGroupName(group.Name, id); err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -93,6 +97,8 @@ func (s *Server) handleModelGroup(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, group)
 
 	case http.MethodDelete:
+		s.routingConfigMu.Lock()
+		defer s.routingConfigMu.Unlock()
 		if err := s.db.DeleteModelGroup(id); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

@@ -58,6 +58,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "stage_fixed is read-only; explicitly migrate and save duty_fixed v2")
 				return
 			}
+			s.routingConfigMu.Lock()
+			defer s.routingConfigMu.Unlock()
 			models, err := s.db.GetModels()
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
@@ -182,6 +184,6 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s.router.Reload()
+	s.reloadRoutingConfig()
 	writeOK(w, map[string]bool{"ok": true})
 }
