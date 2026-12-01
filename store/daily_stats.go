@@ -45,7 +45,10 @@ func (db *DB) QueryDailyStats(startDate, endDate string) ([]DailyModelStats, err
 		}
 		results = append(results, ds)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 // ClearDailyStats 清空所有按日模型统计。

@@ -1,6 +1,6 @@
 // stats.go
 // 内存原子计数器 + 定期持久化到数据库
-// 读取走内存（O(1)），写入异步批量刷盘，不阻塞请求热路径
+// 累计值从内存读取，日统计合并数据库与内存增量。
 //
 // 新增：按日期+模型分统计，缓存 token 计数
 
@@ -301,10 +301,16 @@ func (s *Stats) flushDailyStats() error {
 
 // Snapshot 返回当前统计快照
 func (s *Stats) Snapshot() StatsSnapshot {
+	snapshot, _ := s.SnapshotWithError()
+	return snapshot
+}
+
+// SnapshotWithError 返回当前统计快照及日统计查询错误。
+func (s *Stats) SnapshotWithError() (StatsSnapshot, error) {
 	inputTokens := s.InputTokens.Load()
 	outputTokens := s.OutputTokens.Load()
 	cacheRead := s.CacheRead.Load()
-	today := s.TodayStats()
+	today, err := s.todayStats()
 	return StatsSnapshot{
 		TotalRequests:     s.TotalRequests.Load(),
 		TotalErrors:       s.TotalErrors.Load(),
@@ -324,7 +330,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		TodayCacheWrite:   today.CacheWrite,
 		TodayCredits:      today.Credits,
 		TodayTotalTokens:  today.InputTokens + today.OutputTokens,
-	}
+	}, err
 }
 
 func cacheHitRatio(cacheRead, inputTokens int64) float64 {
@@ -388,9 +394,21 @@ func (s *Stats) Clear() error {
 
 // GetDailyStats 获取指定日期范围的按模型统计，合并数据库与尚未刷盘的内存增量。
 func (s *Stats) GetDailyStats(startDate, endDate string) []DailyModelStats {
+	rows, _ := s.GetDailyStatsWithError(startDate, endDate)
+	return rows
+}
+
+// GetDailyStatsWithError 同时返回数据库查询错误，查询失败时结果仅包含内存增量。
+func (s *Stats) GetDailyStatsWithError(startDate, endDate string) ([]DailyModelStats, error) {
+	// 刷盘会在数据库与内存之间转移增量，两个来源必须在同一次刷盘的同一侧读取。
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
 	merged := make(map[string]*DailyModelStats)
+	var queryErr error
 	if s.db != nil {
-		results, _ := s.db.QueryDailyStats(startDate, endDate)
+		var results []DailyModelStats
+		results, queryErr = s.db.QueryDailyStats(startDate, endDate)
 		for _, row := range results {
 			cp := row
 			merged[row.Date+"|"+row.ModelID] = &cp
@@ -436,15 +454,21 @@ func (s *Stats) GetDailyStats(startDate, endDate string) []DailyModelStats {
 		}
 		return results[i].Date > results[j].Date
 	})
-	return results
+	return results, queryErr
 }
 
 // TodayStats 返回按本地时间自然日（00:00）分界的当日聚合统计。
 func (s *Stats) TodayStats() DailyModelStats {
+	total, _ := s.todayStats()
+	return total
+}
+
+func (s *Stats) todayStats() (DailyModelStats, error) {
 	today := statsDay(time.Now())
 	var total DailyModelStats
 	total.Date = today
-	for _, row := range s.GetDailyStats(today, today) {
+	rows, err := s.GetDailyStatsWithError(today, today)
+	for _, row := range rows {
 		total.Requests += row.Requests
 		total.Errors += row.Errors
 		total.InputTokens += row.InputTokens
@@ -455,7 +479,7 @@ func (s *Stats) TodayStats() DailyModelStats {
 		total.GenerationSpeedSum += row.GenerationSpeedSum
 		total.GenerationSpeedSamples += row.GenerationSpeedSamples
 	}
-	return total
+	return total, err
 }
 
 // TodayCredits 返回按本地时间自然日（00:00）分界的当日 Credit 用量。

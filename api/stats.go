@@ -1,5 +1,5 @@
 // api/stats.go
-// 统计数据接口：读内存计数器，O(1)，不查数据库
+// 统计数据接口，累计值从内存读取，日统计合并数据库与内存增量。
 // 支持 ?type=daily&start=2024-01-01&end=2024-01-07 查询按日模型统计
 
 package api
@@ -62,7 +62,11 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		if endDate == "" {
 			endDate = store.StatsDay(time.Now())
 		}
-		daily := s.stats.GetDailyStats(startDate, endDate)
+		daily, err := s.stats.GetDailyStatsWithError(startDate, endDate)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		dailyWithUSD := make([]dailyStatsResponse, 0, len(daily))
 		for _, row := range daily {
 			response := dailyStatsResponse{
@@ -83,5 +87,10 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeOK(w, newStatsResponse(s.stats.Snapshot()))
+	snapshot, err := s.stats.SnapshotWithError()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeOK(w, newStatsResponse(snapshot))
 }
