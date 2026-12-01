@@ -18,13 +18,21 @@ func TestModelProbeUserAgentFollowsProvider(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		received <- r.Header.Clone()
 		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			io.WriteString(w, geminiProbeTestResponse)
+			return
+		}
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer upstream.Close()
 	seenSessions := make(map[string]bool)
 	for _, provider := range []string{"openai", "anthropic", "gemini", "codex"} {
+		endpoint := "/v1/chat/completions"
+		if provider == "gemini" {
+			endpoint = "/v1beta/models/{model}:streamGenerateContent"
+		}
 		for _, enabled := range []bool{false, true, true, false} {
-			model := &store.Model{Provider: provider, BaseURL: upstream.URL, Endpoint: "/v1/chat/completions", EnableOpenCodeSession: enabled, APIKey: "test-token", AccessTokenExpiresAt: time.Now().Add(time.Hour).Unix()}
+			model := &store.Model{Provider: provider, BaseURL: upstream.URL, Endpoint: endpoint, EnableOpenCodeSession: enabled, APIKey: "test-token", AccessTokenExpiresAt: time.Now().Add(time.Hour).Unix()}
 			result := runModelTest(model, "test")
 			if !result.OK {
 				t.Fatal(result.Error)

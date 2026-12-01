@@ -4,19 +4,22 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
-	json "github.com/goccy/go-json"
-	"github.com/google/uuid"
 	"io"
 	"kiro-proxy/codex"
+	"kiro-proxy/converter"
 	"kiro-proxy/store"
 	"kiro-proxy/ua"
 	"kiro-proxy/upstreamproxy"
 	"net/http"
 	"strings"
 	"time"
+
+	json "github.com/goccy/go-json"
+	"github.com/google/uuid"
 )
 
 type testRequest struct {
@@ -92,6 +95,16 @@ func runModelTestWithManager(ctx context.Context, input *store.Model, model stri
 
 	var reqBody []byte
 	switch {
+	case m.Provider == "gemini":
+		if !m.DisableAutoSuffix {
+			upstreamURL = strings.Replace(upstreamURL, "{model}", model, 1)
+		}
+		// 沿用上游默认生成配置，避免思考过程耗尽过小的输出上限。
+		body, err := converter.KiroToGemini(&converter.ParsedConversation{CurrentContent: "Hi"}, model, "", converter.GeminiRequestOptions{})
+		if err != nil {
+			return testResult{Error: err.Error()}
+		}
+		reqBody = body
 	case m.Provider == "anthropic":
 		reqBody, _ = json.Marshal(map[string]interface{}{
 			"model":      model,
@@ -143,6 +156,19 @@ func runModelTestWithManager(ctx context.Context, input *store.Model, model stri
 	case "anthropic":
 		httpReq.Header.Set("x-api-key", m.APIKey)
 		httpReq.Header.Set("anthropic-version", "2023-06-01")
+	case "gemini":
+		httpReq = httpReq.WithContext(ctx)
+		httpReq.Header.Set("Accept", "text/event-stream")
+		if !m.DisableAutoSuffix || m.APIKey != "" {
+			query := httpReq.URL.Query()
+			if !m.DisableAutoSuffix {
+				query.Set("alt", "sse")
+			}
+			if m.APIKey != "" {
+				query.Set("key", m.APIKey)
+			}
+			httpReq.URL.RawQuery = query.Encode()
+		}
 	case "codex":
 		codex.ApplyHeaders(httpReq, m.APIKey, m.CodexAccountID, true)
 		httpReq.Header.Set("Accept", "text/event-stream")
@@ -161,6 +187,9 @@ func runModelTestWithManager(ctx context.Context, input *store.Model, model stri
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		if m.Provider == "gemini" {
+			err = sanitizeUpstreamRequestError(err)
+		}
 		return testResult{Error: "请求失败: " + err.Error()}
 	}
 	defer resp.Body.Close()
@@ -168,6 +197,9 @@ func runModelTestWithManager(ctx context.Context, input *store.Model, model stri
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return testResult{Error: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))}
+	}
+	if m.Provider == "gemini" {
+		return readGeminiModelTest(resp.Body, start)
 	}
 
 	// 读取第一个有内容的 SSE 事件，测量 TTFB
@@ -213,4 +245,74 @@ func runModelTestWithManager(ctx context.Context, input *store.Model, model stri
 		TTFB:         ttfb,
 		TokensPerSec: tps,
 	}
+}
+
+func readGeminiModelTest(body io.Reader, start time.Time) testResult {
+	scanner := bufio.NewScanner(body)
+	var event strings.Builder
+	var ttfb int64
+	totalChars := 0
+	for scanner.Scan() {
+		line := scanner.Text()
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			if event.Len()+len(data) >= bufio.MaxScanTokenSize {
+				return testResult{Error: "Gemini 流式事件过大"}
+			}
+			event.WriteString(strings.TrimPrefix(data, " "))
+			event.WriteByte('\n')
+			continue
+		}
+		if line != "" || event.Len() == 0 {
+			continue
+		}
+		data := strings.TrimSpace(event.String())
+		event.Reset()
+		if data == "[DONE]" {
+			break
+		}
+		if data == "" {
+			continue
+		}
+		var chunk struct {
+			Error      *json.RawMessage `json:"error"`
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text    string `json:"text"`
+						Thought bool   `json:"thought"`
+					} `json:"parts"`
+				} `json:"content"`
+				FinishReason string `json:"finishReason"`
+			} `json:"candidates"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return testResult{Error: "解析 Gemini 流式响应失败: " + err.Error()}
+		}
+		if chunk.Error != nil {
+			return testResult{Error: "Gemini 流式响应错误: " + data}
+		}
+		finished := false
+		for _, candidate := range chunk.Candidates {
+			finished = finished || candidate.FinishReason != ""
+			for _, part := range candidate.Content.Parts {
+				if part.Thought || part.Text == "" {
+					continue
+				}
+				if totalChars == 0 {
+					ttfb = time.Since(start).Milliseconds()
+				}
+				totalChars += len(part.Text)
+			}
+		}
+		if finished || totalChars > 200 {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return testResult{Error: "读取 Gemini 流式响应失败: " + err.Error()}
+	}
+	if totalChars == 0 {
+		return testResult{Error: "Gemini 流式响应未返回文本"}
+	}
+	return testResult{OK: true, TTFB: ttfb, TokensPerSec: float64(totalChars) / 4 / time.Since(start).Seconds()}
 }
