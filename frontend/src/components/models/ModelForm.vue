@@ -82,6 +82,8 @@ watch([() => props.visible, () => props.model], ([visible], [wasVisible]) => {
   oauthAuthUrl.value = ''
   oauthCallbackUrl.value = ''
   oauthError.value = ''
+  syncingUpstreamModels.value = false
+  resetUpstreamModels()
   discardConfirmVisible.value = false
   initialSnapshot.value = ''
   loadingModel.value = visible
@@ -98,7 +100,6 @@ watch([() => props.visible, () => props.model], ([visible], [wasVisible]) => {
       form.value = defaultForm()
     }
     showKey.value = false
-    resetUpstreamModels()
     nextTick(() => {
       if (session !== editSession) return
       initialSnapshot.value = JSON.stringify(form.value)
@@ -396,7 +397,8 @@ function upstreamModelsConfigKey() {
 }
 
 async function handleSyncUpstreamModels() {
-  if (syncingUpstreamModels.value || !canSyncUpstreamModels.value) return
+  if (!props.visible || syncingUpstreamModels.value || !canSyncUpstreamModels.value) return
+  const session = editSession
   const configKey = upstreamModelsConfigKey()
   syncingUpstreamModels.value = true
   upstreamModelsError.value = ''
@@ -408,6 +410,7 @@ async function handleSyncUpstreamModels() {
       api_key: form.value.api_key,
       proxy_url: form.value.proxy_url
     })
+    if (session !== editSession) return
     if (upstreamModelsConfigKey() !== configKey) {
       resetUpstreamModels()
       return
@@ -419,9 +422,12 @@ async function handleSyncUpstreamModels() {
       upstreamModelsError.value = '上游未返回可用模型'
     } else {
       upstreamModelsDialogVisible.value = true
-      nextTick(() => upstreamModelsDialogRef.value?.querySelector('input')?.focus())
+      nextTick(() => {
+        if (session === editSession) upstreamModelsDialogRef.value?.querySelector('input')?.focus()
+      })
     }
   } catch (e) {
+    if (session !== editSession) return
     if (upstreamModelsConfigKey() !== configKey) {
       resetUpstreamModels()
       return
@@ -429,7 +435,7 @@ async function handleSyncUpstreamModels() {
     upstreamModels.value = []
     upstreamModelsError.value = e?.message || '同步上游模型失败'
   } finally {
-    syncingUpstreamModels.value = false
+    if (session === editSession) syncingUpstreamModels.value = false
   }
 }
 
