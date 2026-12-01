@@ -1125,14 +1125,16 @@ func mergeLocalCompatUsage(dst *localCompatUsage, api localCompatAPI, body []byt
 			}
 		}
 	} else if api == localCompatResponses {
-		if responseRaw := root["response"]; len(responseRaw) > 0 {
-			var response map[string]json.RawMessage
-			if json.Unmarshal(responseRaw, &response) == nil && len(response["usage"]) > 0 {
-				usageRaw = response["usage"]
-			}
-		}
+		usageRaw = responsesUsageRaw(root, contentMetricObject(root, "response"))
 	}
 	mergeUsageObject(dst, usageRaw)
+}
+
+func responsesUsageRaw(root, response map[string]json.RawMessage) json.RawMessage {
+	if usage := response["usage"]; len(usage) > 0 {
+		return usage
+	}
+	return root["usage"]
 }
 
 func mergeUsageObject(dst *localCompatUsage, raw json.RawMessage) {

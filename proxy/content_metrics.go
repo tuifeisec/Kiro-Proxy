@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -113,8 +114,8 @@ type contentMetrics struct {
 	// observationIncomplete is sticky: once a bounded parser limit or invalid
 	// data makes a relevant part of the stream unobservable, later valid events
 	// cannot turn the measurement back into a complete observation. Known
-	// Responses metadata snapshots are explicitly ignored before setting this
-	// flag because they do not carry content or usage needed by the metric.
+	// Responses metadata snapshots within the compatibility bound can be
+	// validated and skipped because they carry neither content nor final usage.
 	observationIncomplete  bool
 	firstContentHook       func(time.Time, string)
 	firstContentHookCalled bool
@@ -218,7 +219,7 @@ func (m *contentMetrics) appendLineLocked(part []byte) {
 	if m.lineTooLarge || len(part) == 0 {
 		return
 	}
-	if len(m.line)+len(part) > contentMetricMaxLineBytes {
+	if len(m.line)+len(part) > m.eventLimitLocked(contentMetricMaxLineBytes) {
 		m.line = nil
 		m.lineTooLarge = true
 		return
@@ -229,6 +230,9 @@ func (m *contentMetrics) appendLineLocked(part []byte) {
 func (m *contentMetrics) finishLineLocked(now time.Time) {
 	line := m.line
 	m.line = m.line[:0]
+	if cap(line) > contentMetricMaxLineBytes {
+		m.line = nil
+	}
 	if m.lineTooLarge {
 		m.lineTooLarge = false
 		m.dataTooLarge = true
@@ -255,9 +259,13 @@ func (m *contentMetrics) finishLineLocked(now time.Time) {
 		if m.dataTooLarge {
 			return
 		}
-		if len(m.data)+len(value)+1 > contentMetricMaxDataBytes {
+		if len(m.data)+len(value)+1 > m.eventLimitLocked(contentMetricMaxDataBytes) {
 			m.data = nil
 			m.dataTooLarge = true
+			return
+		}
+		if len(m.data) == 0 && len(value) >= contentMetricMaxDataBytes {
+			m.data = value
 			return
 		}
 		if len(m.data) > 0 {
@@ -267,20 +275,28 @@ func (m *contentMetrics) finishLineLocked(now time.Time) {
 	}
 }
 
+func (m *contentMetrics) eventLimitLocked(ordinaryLimit int) int {
+	// Data-only Responses events may declare their type after the snapshot.
+	// Share the raw usage parser's bound while inspecting possible snapshots.
+	if m.protocol == contentMetricProtocolResponses &&
+		(m.eventType == "" || m.eventType == "response.completed" || contentMetricIsResponsesMetadata(m.eventType)) {
+		return localCompatBodyLimit
+	}
+	return ordinaryLimit
+}
+
 func (m *contentMetrics) finishEventLocked(now time.Time) {
 	defer func() {
 		m.eventType = ""
-		m.data = m.data[:0]
+		if cap(m.data) > contentMetricMaxDataBytes {
+			m.data = nil
+		} else {
+			m.data = m.data[:0]
+		}
 		m.dataTooLarge = false
 	}()
 	data := bytes.TrimSpace(m.data)
-	if len(data) == 0 {
-		if m.dataTooLarge && m.firstEventAt.IsZero() {
-			m.firstEventAt = now
-		}
-		if m.dataTooLarge && !contentMetricCanIgnoreOversizedEvent(m.protocol, m.eventType) {
-			m.observationIncomplete = true
-		}
+	if len(data) == 0 && !m.dataTooLarge {
 		return
 	}
 	// The event boundary itself is observable even when its JSON is unknown or
@@ -289,14 +305,16 @@ func (m *contentMetrics) finishEventLocked(now time.Time) {
 	if m.firstEventAt.IsZero() {
 		m.firstEventAt = now
 	}
+	if m.dataTooLarge {
+		m.observationIncomplete = true
+		return
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		m.terminalSeen = true
 		return
 	}
-	if m.dataTooLarge {
-		if !contentMetricCanIgnoreOversizedEvent(m.protocol, m.eventType) {
-			m.observationIncomplete = true
-		}
+	if len(m.data)+1 > contentMetricMaxDataBytes {
+		m.observeLargeResponsesSnapshotLocked(data)
 		return
 	}
 	var payload map[string]json.RawMessage
@@ -350,6 +368,57 @@ func (m *contentMetrics) finishEventLocked(now time.Time) {
 		}
 		m.lastSpeedContentAt = now
 	}
+}
+
+func contentMetricResponsesOutputHasReasoning(raw json.RawMessage) bool {
+	var items []struct {
+		Type string `json:"type"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &items) != nil {
+		return false
+	}
+	for _, item := range items {
+		if item.Type == "reasoning" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *contentMetrics) observeLargeResponsesSnapshotLocked(data []byte) {
+	// Validate the whole frame and use the same exact keys as billing.
+	var payload map[string]json.RawMessage
+	if !stdjson.Valid(data) || json.Unmarshal(data, &payload) != nil || payload == nil {
+		m.observationIncomplete = true
+		return
+	}
+	eventType := contentMetricString(payload, "type")
+	if m.eventType != "" && eventType != "" && m.eventType != eventType {
+		m.observationIncomplete = true
+		return
+	}
+	if eventType == "" {
+		eventType = m.eventType
+	}
+	if contentMetricIsResponsesMetadata(eventType) {
+		return
+	}
+	if eventType != "response.completed" {
+		m.observationIncomplete = true
+		return
+	}
+	response := contentMetricObject(payload, "response")
+	status, responseStatus := contentMetricString(payload, "status"), contentMetricString(response, "status")
+	if (status != "" && status != "completed") || (responseStatus != "" && responseStatus != "completed") ||
+		contentMetricRawHasValue(payload["error"]) || contentMetricRawHasValue(response["error"]) {
+		m.observationIncomplete = true
+		return
+	}
+	m.terminalSeen = true
+	m.gptReasoningSeen = m.gptReasoningSeen || contentMetricResponsesOutputHasReasoning(payload["output"]) ||
+		contentMetricResponsesOutputHasReasoning(response["output"])
+	m.observeResponsesUsageLocked(responsesUsageRaw(payload, response), true)
+	m.refreshSpeedOutputTokensLocked()
 }
 
 func (m *contentMetrics) takeFirstContentHookLocked() func(time.Time, string) {
@@ -442,6 +511,16 @@ func contentMetricIsSpeedContent(protocol contentMetricProtocol, contentType str
 
 func contentMetricHasGPTReasoning(protocol contentMetricProtocol, eventType string, payload map[string]json.RawMessage) bool {
 	if protocol == contentMetricProtocolResponses {
+		switch eventType {
+		case "response.output_item.added", "response.output_item.done":
+			return contentMetricString(contentMetricObject(payload, "item"), "type") == "reasoning"
+		case "response.reasoning_text.done", "response.reasoning_summary_text.done",
+			"response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+			return true
+		case "response.completed":
+			return contentMetricResponsesOutputHasReasoning(payload["output"]) ||
+				contentMetricResponsesOutputHasReasoning(contentMetricObject(payload, "response")["output"])
+		}
 		return classifyContentMetricEvent(protocol, eventType, payload) == contentMetricReasoning
 	}
 	if protocol != contentMetricProtocolChat {
@@ -536,13 +615,7 @@ func (m *contentMetrics) observeUsageLocked(eventType string, payload map[string
 		}
 	case contentMetricProtocolResponses:
 		response := contentMetricObject(payload, "response")
-		usage := contentMetricObject(response, "usage")
-		if usage == nil {
-			usage = contentMetricObject(payload, "usage")
-		}
-		if usage != nil {
-			m.observeGPTUsageLocked(usage)
-		}
+		m.observeResponsesUsageLocked(responsesUsageRaw(payload, response), eventType == "response.completed")
 	case contentMetricProtocolAnthropic:
 		var usage map[string]json.RawMessage
 		switch eventType {
@@ -572,6 +645,29 @@ func (m *contentMetrics) observeSingleUsageLocked(usage map[string]json.RawMessa
 		}
 	}
 	m.refreshSpeedOutputTokensLocked()
+}
+
+func (m *contentMetrics) observeResponsesUsageLocked(raw json.RawMessage, completed bool) {
+	if len(raw) == 0 {
+		return
+	}
+	var usage map[string]json.RawMessage
+	if json.Unmarshal(raw, &usage) != nil {
+		m.speedUsageUnsupported = true
+	}
+	if completed && usage != nil {
+		// Keep the total and breakdown from the same billable usage object.
+		m.speedTotalKnown = false
+		m.speedReasoningKnown = false
+		m.speedRejectedKnown = false
+		m.speedAudioKnown = false
+		if total, present, valid := contentMetricTokenFields(usage, "completion_tokens", "output_tokens"); present && valid {
+			var billed localCompatUsage
+			mergeUsageObject(&billed, raw)
+			m.speedUsageUnsupported = m.speedUsageUnsupported || int64(billed.OutputTokens) != total
+		}
+	}
+	m.observeGPTUsageLocked(usage)
 }
 
 func (m *contentMetrics) observeGPTUsageLocked(usage map[string]json.RawMessage) {
@@ -979,15 +1075,8 @@ func contentMetricTerminalEvent(protocol contentMetricProtocol, eventType string
 	return false
 }
 
-// Responses providers may repeat the full tool schema in metadata events. A
-// single data line can exceed the bounded observer buffer even though the
-// event contains no output, usage, or terminal state. It is safe to discard
-// only these known metadata snapshots; oversized content or terminal events
-// must keep the conservative incomplete result.
-func contentMetricCanIgnoreOversizedEvent(protocol contentMetricProtocol, eventType string) bool {
-	if protocol != contentMetricProtocolResponses {
-		return false
-	}
+// Responses providers may repeat the full tool schema in these snapshots.
+func contentMetricIsResponsesMetadata(eventType string) bool {
 	switch eventType {
 	case "codex.response.metadata", "response.created", "response.in_progress":
 		return true

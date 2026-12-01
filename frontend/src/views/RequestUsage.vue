@@ -7,7 +7,7 @@ import IconCopy from '../components/icons/IconCopy.vue'
 import { useToast } from '../composables/useToast.js'
 import { statsDaysAgo } from '../utils/date.js'
 import { formatNum, formatTokenRate, formatUsd } from '../utils/format.js'
-import { tokenSpeedExplanation } from '../utils/tokenSpeed.js'
+import { requestAverageTokenRate, tokenSpeedExplanation } from '../utils/tokenSpeed.js'
 
 const items = ref([])
 const summary = ref({})
@@ -437,7 +437,7 @@ onBeforeUnmount(() => {
                 <th class="fit-column text-right font-medium">费用（USD）</th>
                 <th class="fit-column text-right font-medium">首字</th>
                 <th class="fit-column text-right font-medium">总耗时</th>
-                <th class="fit-column text-right font-medium" title="(测速 Token − 1) ÷ 真实内容增量区间；GPT 按上游用量细分排除隐藏推理，悬停查看口径或缺值原因">输出 tok/s</th>
+                <th class="fit-column text-right font-medium" title="输出速度按内容增量计时。标为「请求均速」的数值按总输出和请求总耗时计算。">输出 tok/s</th>
                 <th class="fit-column font-medium">推理</th>
                 <th class="fit-column font-medium">档位</th>
                 <th class="font-medium">异常</th>
@@ -468,7 +468,10 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="fit-column text-right tabular-nums"><span class="cursor-help whitespace-nowrap" @mouseenter="showTooltip('timing', item, $event)" @mousemove="moveTooltip" @mouseleave="hideTooltip">{{ formatDuration(item.first_byte_ms) }}</span></td>
                 <td class="fit-column text-right tabular-nums"><span class="cursor-help whitespace-nowrap" @mouseenter="showTooltip('total', item, $event)" @mousemove="moveTooltip" @mouseleave="hideTooltip">{{ formatDuration(item.duration_ms) }}</span></td>
-                <td class="fit-column whitespace-nowrap text-right font-mono tabular-nums text-ink-2" :title="tokenSpeedExplanation(item)">{{ formatTokenRate(item.tokens_per_second) }}</td>
+                <td class="fit-column whitespace-nowrap text-right font-mono tabular-nums text-ink-2" :title="tokenSpeedExplanation(item)">
+                  {{ formatTokenRate(item.tokens_per_second ?? requestAverageTokenRate(item)) }}
+                  <span v-if="requestAverageTokenRate(item) != null" class="ml-0.5 font-sans text-[10px] text-ink-3">请求均速</span>
+                </td>
                 <td class="fit-column whitespace-nowrap" :title="item.reasoning_effort || 'Default'">{{ item.reasoning_effort || 'Default' }}</td>
                 <td class="fit-column whitespace-nowrap" :title="item.service_tier || 'Standard'">{{ item.service_tier || 'Standard' }}</td>
                 <td class="max-w-0 text-[11px] text-danger" :title="item.error_message"><div class="truncate">{{ item.error_message || '—' }}</div></td>
@@ -595,7 +598,10 @@ onBeforeUnmount(() => {
                 <div><dt class="text-ink-4">缓存写入</dt><dd class="mt-0.5 font-medium tabular-nums text-success">{{ formatNum(selectedItem.cache_write_tokens) }}</dd></div>
                 <div><dt class="text-ink-4">总 Token</dt><dd class="mt-0.5 font-semibold tabular-nums text-ink">{{ formatNum(totalTokens(selectedItem)) }}</dd></div>
                 <div><dt class="text-ink-4">费用（USD）</dt><dd class="mt-0.5 font-semibold tabular-nums text-warning">{{ formatUsd(totalCostUsd(selectedItem)) }}</dd></div>
-                <div><dt class="text-ink-4">输出速度</dt><dd class="mt-0.5 font-semibold tabular-nums text-ink">{{ formatTokenRate(selectedItem.tokens_per_second) }} tok/s</dd></div>
+                <div>
+                  <dt class="text-ink-4">{{ requestAverageTokenRate(selectedItem) != null ? '请求均速' : '输出速度' }}</dt>
+                  <dd class="mt-0.5 font-semibold tabular-nums text-ink">{{ formatTokenRate(selectedItem.tokens_per_second ?? requestAverageTokenRate(selectedItem)) }} tok/s</dd>
+                </div>
               </dl>
               <p class="mt-2 text-[11px] leading-4 text-ink-4">{{ tokenSpeedExplanation(selectedItem) }}</p>
             </section>

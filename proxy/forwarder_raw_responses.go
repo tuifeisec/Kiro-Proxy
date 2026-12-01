@@ -580,6 +580,8 @@ type rawResponsesUsageBody struct {
 	pending            []byte
 	jsonBody           []byte
 	eventType          string
+	eventData          []byte
+	eventDataTooLarge  bool
 	terminal           bool
 	failure            bool
 	failureInfo        string
@@ -644,6 +646,9 @@ func (b *rawResponsesUsageBody) Close() error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		if !b.finalized {
+			if b.isSSE {
+				b.consumeSSEEventLocked()
+			}
 			if b.terminal && !b.failure {
 				b.closeAfterTerminal = true
 			} else {
@@ -676,6 +681,8 @@ func (b *rawResponsesUsageBody) feedSSELocked(data []byte) {
 			if len(b.pending)+newline <= localCompatBodyLimit {
 				b.pending = append(b.pending, data[:newline]...)
 				b.consumeSSELineLocked(b.pending)
+			} else {
+				b.eventDataTooLarge = true
 			}
 			b.pending = nil
 			data = data[newline+1:]
@@ -684,6 +691,7 @@ func (b *rawResponsesUsageBody) feedSSELocked(data []byte) {
 		if len(b.pending)+len(data) > localCompatBodyLimit {
 			b.pending = nil
 			b.dropping = true
+			b.eventDataTooLarge = true
 			return
 		}
 		b.pending = append(b.pending, data...)
@@ -692,20 +700,44 @@ func (b *rawResponsesUsageBody) feedSSELocked(data []byte) {
 }
 
 func (b *rawResponsesUsageBody) consumeSSELineLocked(line []byte) {
+	if len(bytes.TrimSuffix(line, []byte{'\r'})) == 0 {
+		b.consumeSSEEventLocked()
+		return
+	}
 	line = bytes.TrimSpace(line)
 	if bytes.HasPrefix(line, []byte("event:")) {
 		b.eventType = strings.TrimSpace(string(bytes.TrimPrefix(line, []byte("event:"))))
 		return
 	}
-	if !bytes.HasPrefix(line, []byte("data:")) {
+	data, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok || b.eventDataTooLarge {
 		return
 	}
-	data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+	data = bytes.TrimSpace(data)
+	if len(b.eventData) == 0 {
+		b.eventData = data
+		return
+	}
+	if len(b.eventData)+len(data)+1 > localCompatBodyLimit {
+		b.eventData = nil
+		b.eventDataTooLarge = true
+		return
+	}
+	b.eventData = append(b.eventData, '\n')
+	b.eventData = append(b.eventData, data...)
+}
+
+func (b *rawResponsesUsageBody) consumeSSEEventLocked() {
+	data, eventType, tooLarge := b.eventData, b.eventType, b.eventDataTooLarge
+	b.eventData, b.eventType, b.eventDataTooLarge = nil, "", false
+	if tooLarge {
+		return
+	}
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
 		return
 	}
 	mergeLocalCompatUsage(&b.localUsage, localCompatResponses, data)
-	terminal, failure, detail := classifyRawResponsesTerminal(b.eventType, data)
+	terminal, failure, detail := classifyRawResponsesTerminal(eventType, data)
 	b.terminal = b.terminal || terminal
 	if failure {
 		b.failure = true
@@ -713,7 +745,6 @@ func (b *rawResponsesUsageBody) consumeSSELineLocked(line []byte) {
 			b.failureInfo = detail
 		}
 	}
-	b.eventType = ""
 }
 
 func (b *rawResponsesUsageBody) finishEOF() {
@@ -728,6 +759,7 @@ func (b *rawResponsesUsageBody) finishEOF() {
 			b.consumeSSELineLocked(b.pending)
 			b.pending = nil
 		}
+		b.consumeSSEEventLocked()
 		if b.failure {
 			errorMessage = b.failureInfo
 		} else if !b.terminal {
@@ -751,6 +783,9 @@ func (b *rawResponsesUsageBody) finish(errorMessage string) {
 	b.finishOnce.Do(func() {
 		b.mu.Lock()
 		b.finalized = true
+		if b.isSSE {
+			b.consumeSSEEventLocked()
+		}
 		usage := b.localUsage
 		observedFailure := b.failure
 		closeBeforeEOF := b.closeBeforeEOF
