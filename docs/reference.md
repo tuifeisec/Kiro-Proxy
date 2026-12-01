@@ -223,6 +223,7 @@ Web UI 由 frontend/dist 嵌入 Go 二进制，后端路由在 proxy/server.go �
 ~~~text
 GET/POST/PUT/DELETE /api/models
 GET                 /api/stats
+GET                 /api/service/status
 GET                 /api/request-usage
 GET/PUT             /api/settings
 POST                /api/test-model
@@ -233,6 +234,8 @@ POST                /api/kiro-restart
 GET                 /api/logs
 GET                 /ws
 ~~~
+
+仪表盘的代理服务状态以 `/api/service/status` 的布尔值 `proxy_running` 为准。`ui_running` 表示管理界面在线，`running` 表示两者同时在线。首次读取显示「检测中」，状态读取失败或缺少有效代理状态时显示「状态未知」并隐藏运行时长，下次成功读取时更新。统计接口可独立访问。
 
 默认本地兼容入口：
 

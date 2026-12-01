@@ -40,19 +40,6 @@ async function fetchJSON(path, generation = requestGeneration) {
   }
 }
 
-async function checkStatusFromStats(generation = requestGeneration) {
-  try {
-    const payload = await fetchJSON('/api/stats', generation)
-    if (generation !== requestGeneration) return
-    const data = payload.data ?? payload
-    status.value = 'running'
-    uptime.value = formatUptime(Number(data.uptime_seconds || 0))
-  } catch {
-    status.value = 'checking'
-    uptime.value = ''
-  }
-}
-
 async function checkStatus() {
   if (document.hidden || inFlight) return
   const generation = requestGeneration
@@ -60,14 +47,16 @@ async function checkStatus() {
   try {
     const data = await fetchJSON('/api/service/status', generation)
     if (generation !== requestGeneration) return
-    service.value = data
-    // 能拿到 service/status 响应，说明 UI/API 服务正在运行；不要只因 proxy_running 字段异常就显示“已停止”。
-    status.value = data.running || data.proxy_running || data.ui_running ? 'running' : 'stopped'
-    uptime.value = formatUptime(Number(data.uptime_seconds || 0))
+    if (data && typeof data === 'object') service.value = data
+    const proxyRunning = data?.proxy_running
+    status.value = proxyRunning === true ? 'running' : proxyRunning === false ? 'stopped' : 'unknown'
+    uptime.value = status.value === 'unknown' ? '' : formatUptime(Number(data.uptime_seconds || 0))
   } catch {
-    await checkStatusFromStats(generation)
+    if (generation !== requestGeneration) return
+    status.value = 'unknown'
+    uptime.value = ''
   } finally {
-    inFlight = false
+    if (generation === requestGeneration) inFlight = false
   }
 }
 

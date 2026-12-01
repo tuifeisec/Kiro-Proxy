@@ -2,6 +2,12 @@
 import { useServiceStatus } from '../../composables/useServiceStatus.js'
 
 const { service, status, uptime } = useServiceStatus()
+const statusLabels = {
+  checking: '检测中',
+  running: '运行中',
+  stopped: '已停止',
+  unknown: '状态未知',
+}
 </script>
 
 <template>
@@ -13,11 +19,11 @@ const { service, status, uptime } = useServiceStatus()
         :class="{
           'ui-status-success': status === 'running',
           'ui-status-danger': status === 'stopped',
-          'bg-surface-2 text-ink-3': status === 'checking',
+          'bg-surface-2 text-ink-3': status === 'checking' || status === 'unknown',
         }"
       >
         <span class="h-1.5 w-1.5 rounded-full" :class="status === 'running' ? 'bg-success' : status === 'stopped' ? 'bg-danger' : 'bg-ink-4'"></span>
-        {{ status === 'running' ? '运行中' : status === 'stopped' ? '已停止' : '检测中' }}
+        {{ statusLabels[status] }}
       </span>
     </div>
 
