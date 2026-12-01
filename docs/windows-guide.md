@@ -23,6 +23,8 @@ Windows 发行包可从 GitHub Releases 下载。GitHub 自动生成的 “Sourc
 | Gemini | API Key；按模型与上游要求配置地址 |
 | Codex | OAuth 凭据；按页面流程配置 |
 
+编辑普通模型并保留 Provider 时，模型 ID、基础地址、API Key 和端点仍为必填项。原样保留 API Key 掩码会继续使用已保存的密钥。必填项为空时，保存会提示缺失字段，原配置继续生效。
+
 选择 OpenAI Provider 不代表上游服务一定支持 Responses。测试失败时，先检查地址、端点、模型 ID、凭据与上游网络连接。更多字段见[模型路由参考](reference.md#模型路由)。
 
 ## 连接 Kiro

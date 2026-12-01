@@ -218,6 +218,22 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 				writeError(w, status, "Codex 账号预检测失败: "+err.Error())
 				return
 			}
+		} else if !providerChanged {
+			var missingField string
+			switch {
+			case strings.TrimSpace(m.ModelID) == "":
+				missingField = "model_id"
+			case strings.TrimSpace(m.BaseURL) == "":
+				missingField = "base_url"
+			case strings.TrimSpace(m.APIKey) == "":
+				missingField = "api_key"
+			case strings.TrimSpace(m.Endpoint) == "":
+				missingField = "endpoint"
+			}
+			if missingField != "" {
+				writeError(w, http.StatusBadRequest, missingField+" 不能为空")
+				return
+			}
 		}
 		s.routingConfigMu.Lock()
 		defer s.routingConfigMu.Unlock()
