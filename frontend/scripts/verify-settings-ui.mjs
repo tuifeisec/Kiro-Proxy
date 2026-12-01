@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright')
-const dist = resolve(dirname(fileURLToPath(import.meta.url)), '../dist')
+const dist = resolve(process.env.SETTINGS_UI_DIST || resolve(dirname(fileURLToPath(import.meta.url)), '../dist'))
+const scenarioFilter = new RegExp(process.argv[2] ?? '')
 const contentTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }
 const server = createServer(async (request, response) => {
   const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
@@ -123,6 +124,7 @@ async function fixture({ models = upstreamModels, settings = {}, failModels = fa
 }
 
 async function test(name, work) {
+  if (!scenarioFilter.test(name)) return
   await work()
   results.push(name)
   console.log(`PASS ${name}`)
@@ -441,11 +443,72 @@ try {
     await page.goto(origin)
     await page.waitForFunction(() => document.querySelector('#classifier-model-choice')?.value === 'm-default')
     assert.match(await classifierChoice(page).locator('option:checked').innerText(), /m-default.*列表中不可用/)
+    await visible(page.getByRole('status').filter({ hasText: /m-default.*暂无法确认/ }))
     assert.equal(state.writes.length, 0)
     state.failModels = false
     await page.reload()
     await page.waitForFunction(() => document.querySelector('#classifier-model-choice option:checked')?.textContent?.includes('Light'))
     assert.equal(await classifierChoice(page).locator('option').filter({ hasText: '列表中不可用' }).count(), 0)
+    await end(f)
+  })
+
+  await test('停用的Classifier选项不可选，已保存引用保留并显示回退', async () => {
+    const f = await fixture({ settings: { classifier_model_id: 'm-default' } })
+    const { page, state } = f
+    const choice = classifierChoice(page)
+    const save = page.getByRole('button', { name: '保存设置', exact: true })
+    const status = page.getByRole('status')
+    state.models[1].enabled = false
+    await page.goto(origin)
+    await visible(status.filter({ hasText: '当前生效：Light' }))
+    assert.equal(await choice.locator('option[value="m-vision"]').isDisabled(), true)
+    assert.equal(state.writes.length, 0)
+
+    state.models[0].enabled = false
+    state.models[1].enabled = true
+    await page.reload()
+    await visible(status.filter({ hasText: /Light.*已停用.*跟随主模型/ }))
+    assert.equal(await status.filter({ hasText: '当前生效' }).count(), 0)
+    assert.equal(await choice.inputValue(), 'm-default')
+    assert.equal(await save.isDisabled(), true)
+    assert.equal(state.writes.length, 0)
+
+    await choice.selectOption('m-vision')
+    await save.click()
+    await visible(status.filter({ hasText: /^当前生效：Vision$/ }))
+    assert.equal(state.writes.length, 1)
+    assert.equal(state.settings.classifier_model_id, 'm-vision')
+    await end(f)
+  })
+
+  await test('历史Classifier引用兼容显示名称和上游ID，缺失时显示回退', async () => {
+    const f = await fixture()
+    const { page, state } = f
+    const status = page.getByRole('status')
+    for (const ref of ['Vision', 'mock-vision', 'missing-model']) {
+      state.settings.classifier_model_id = ref
+      await page.goto(origin)
+      await visible(status.filter({ hasText: ref === 'missing-model' ? /missing-model.*列表中不可用.*跟随主模型/ : /^当前生效：Vision$/ }))
+      assert.equal(await classifierChoice(page).inputValue(), ref)
+    }
+    assert.equal(state.writes.length, 0)
+    await end(f)
+  })
+
+  await test('Classifier草稿选定后停用，保存被拒绝并刷新可用状态', async () => {
+    const f = await fixture({ settings: { classifier_model_id: 'm-default' } })
+    const { page, state } = f
+    const choice = classifierChoice(page)
+    const save = page.getByRole('button', { name: '保存设置', exact: true })
+    await page.goto(origin)
+    await choice.selectOption('m-vision')
+    state.models[1].enabled = false
+    state.failPut = true
+    await save.click()
+    await visible(page.getByRole('status').filter({ hasText: /所选模型不可用.*当前生效：Light/ }))
+    assert.equal(await choice.inputValue(), 'm-vision')
+    assert.equal(await save.isDisabled(), true)
+    assert.equal(state.settings.classifier_model_id, 'm-default')
     await end(f)
   })
 
@@ -614,6 +677,7 @@ try {
     await end(f)
   })
 
+  assert.ok(results.length, '没有匹配的验证场景')
   console.log(JSON.stringify({ passed: results.length, scenarios: results, screenshots: 0, realApiCalls: 0 }, null, 2))
 } finally {
   await browser?.close()

@@ -14,7 +14,7 @@ import TypesafeClassifierSettings from './TypesafeClassifierSettings.vue'
 
 const CLASSIFIER_DISABLED_VALUE = '__disabled__'
 
-const models = ref([])
+const models = ref(null)
 const classifierChoice = ref('')
 const effectiveChoice = ref('')
 const settingsKnown = ref(false)
@@ -31,21 +31,44 @@ let savedTimer = null
 let preserveDraftAfterUnknown = false
 
 const choiceDirty = computed(() => settingsKnown.value && classifierChoice.value !== effectiveChoice.value)
+const enabledModels = computed(() => (models.value ?? []).filter((model) => model.enabled))
 const missingModelChoice = computed(() => (
-  Boolean(classifierChoice.value)
-  && classifierChoice.value !== CLASSIFIER_DISABLED_VALUE
-  && classifierChoice.value !== TYPESAFE_CLASSIFIER_CHOICE
-  && !models.value.some((model) => model.id === classifierChoice.value)
+  isOrdinaryChoice(classifierChoice.value)
+  && !models.value?.some((model) => model.id === classifierChoice.value)
 ))
+const draftUnavailable = computed(() => (
+  isOrdinaryChoice(classifierChoice.value)
+  && !enabledModels.value.some((model) => model.id === classifierChoice.value)
+))
+const classifierStatus = computed(() => {
+  const choice = effectiveChoice.value
+  if (!isOrdinaryChoice(choice) || findClassifierModel(enabledModels.value, choice)) {
+    return `当前生效：${choiceLabel(choice)}`
+  }
+  if (!models.value) return `已配置：${choice}（模型列表不可用，暂无法确认是否生效）`
+  const model = findClassifierModel(models.value, choice)
+  const label = model ? `${model.name || model.model_id}（已停用）` : `${choice}（列表中不可用）`
+  return `已配置：${label}。分类请求按“跟随主模型”规则路由。`
+})
 const typesafeSettingsDisabled = computed(() => (
   saving.value || typesafeBusy.value || !settingsKnown.value || classifierChoice.value !== TYPESAFE_CLASSIFIER_CHOICE
 ))
+
+function isOrdinaryChoice(choice) {
+  return Boolean(choice) && choice !== CLASSIFIER_DISABLED_VALUE && choice !== TYPESAFE_CLASSIFIER_CHOICE
+}
+
+function findClassifierModel(list, choice) {
+  return list.find((model) => model.id === choice)
+    ?? list.find((model) => (model.name || model.model_id) === choice)
+    ?? list.find((model) => model.model_id === choice)
+}
 
 function choiceLabel(choice) {
   if (choice === TYPESAFE_CLASSIFIER_CHOICE) return `Typesafe classifier · ${typesafeModel.value}`
   if (choice === CLASSIFIER_DISABLED_VALUE) return '不使用 Classifier'
   if (!choice) return '跟随主模型'
-  const model = models.value.find((item) => item.id === choice)
+  const model = findClassifierModel(enabledModels.value, choice)
   return model ? (model.name || model.model_id) : choice
 }
 
@@ -79,7 +102,7 @@ async function loadModels() {
     const data = await getModels()
     models.value = Array.isArray(data) ? data : []
   } catch (error) {
-    models.value = []
+    models.value = null
     console.error('加载 Classifier 模型列表失败', error)
     showToast(error?.message || '加载 Classifier 模型列表失败', { tone: 'error' })
   }
@@ -113,7 +136,7 @@ function onTypesafeSaved() {
 }
 
 async function save() {
-  if (saving.value || !settingsKnown.value || !choiceDirty.value) return
+  if (saving.value || !settingsKnown.value || !choiceDirty.value || draftUnavailable.value) return
 
   saving.value = true
   saved.value = false
@@ -140,7 +163,7 @@ async function save() {
     })
   } catch (error) {
     const originalError = error?.message || '保存高级设置失败'
-    const rereadSucceeded = await reloadSettings({ preserveDraft: true })
+    const [rereadSucceeded] = await Promise.all([reloadSettings({ preserveDraft: true }), loadModels()])
     settingsError.value = rereadSucceeded
       ? originalError
       : `${originalError}；重读当前设置失败：${settingsError.value}`
@@ -150,7 +173,7 @@ async function save() {
     return
   }
 
-  const rereadSucceeded = await reloadSettings({ resetChoice: true })
+  const [rereadSucceeded] = await Promise.all([reloadSettings({ resetChoice: true }), loadModels()])
   saving.value = false
   if (!rereadSucceeded) {
     settingsError.value = `已保存，重新读取失败：${settingsError.value}`
@@ -165,7 +188,8 @@ async function save() {
 }
 
 async function retrySettingsRead() {
-  if (await reloadSettings()) showToast('设置已重新读取', { tone: 'success' })
+  const [rereadSucceeded] = await Promise.all([reloadSettings(), loadModels()])
+  if (rereadSucceeded) showToast('设置已重新读取', { tone: 'success' })
   else showToast(settingsError.value, { tone: 'error' })
 }
 
@@ -192,15 +216,15 @@ onUnmounted(() => clearTimeout(savedTimer))
       <option :value="CLASSIFIER_DISABLED_VALUE">不使用 Classifier</option>
       <option :value="TYPESAFE_CLASSIFIER_CHOICE">{{ choiceLabel(TYPESAFE_CLASSIFIER_CHOICE) }}</option>
       <option v-if="missingModelChoice" :value="classifierChoice" disabled>
-        已配置模型 · {{ classifierChoice }}（列表中不可用）
+        已配置模型 · {{ classifierChoice }}{{ findClassifierModel(enabledModels, classifierChoice) ? '' : '（列表中不可用）' }}
       </option>
-      <option v-for="m in models" :key="m.id" :value="m.id">
-        {{ m.name || m.model_id }} - {{ m.model_id }}
+      <option v-for="m in models" :key="m.id" :value="m.id" :disabled="!m.enabled">
+        {{ m.name || m.model_id }} - {{ m.model_id }}{{ m.enabled ? '' : '（已停用）' }}
       </option>
     </select>
 
     <p v-if="settingsKnown" class="mt-1.5 text-[12px] leading-4 text-ink-4" role="status">
-      {{ choiceDirty ? `待保存；当前生效：${choiceLabel(effectiveChoice)}` : `当前生效：${choiceLabel(effectiveChoice)}` }}
+      {{ choiceDirty ? (draftUnavailable ? '所选模型不可用。' : '待保存。') : '' }}{{ classifierStatus }}
     </p>
     <div v-if="settingsError" class="mt-2 rounded-lg border border-danger-tint-line bg-danger-tint px-3 py-2 text-[12px] text-danger" role="alert">
       <p>{{ settingsKnown ? 'Classifier 设置保存失败。' : 'Classifier 设置读取失败，当前不能选择或保存。' }}</p>
@@ -211,7 +235,7 @@ onUnmounted(() => clearTimeout(savedTimer))
     <div class="mt-3 flex items-center gap-2 border-t border-line-2 pt-3">
       <button
         class="h-8 min-w-0 flex-1 ui-primary-button text-[12px] font-semibold shadow-sm disabled:cursor-not-allowed disabled:opacity-60"
-        :disabled="!settingsKnown || saving || typesafeBusy || !choiceDirty"
+        :disabled="!settingsKnown || saving || typesafeBusy || !choiceDirty || draftUnavailable"
         @click="save"
       >
         {{ saving ? '保存中...' : saved ? '✓ 已保存' : '保存设置' }}

@@ -688,13 +688,11 @@ func cloneModel(model *store.Model) *store.Model {
 	return &clone
 }
 
-// ResolveClassifier 返回 classifier 专用模型配置
-// 从 settings 表读取 classifier_model_id，优先按内部 ID 匹配；为兼容旧配置，
-// 也允许填写 Kiro 可见的 Name 或上游 ModelID。
 func (r *Router) GetClassifierSetting() (string, error) {
 	return r.db.GetSetting("classifier_model_id")
 }
 
+// ResolveClassifier 返回 classifier 专用模型配置。
 func (r *Router) ResolveClassifier() *Route {
 	classifierID, _ := r.GetClassifierSetting()
 	if classifierID == "" || IsClassifierDisabledSetting(classifierID) {
@@ -704,34 +702,8 @@ func (r *Router) ResolveClassifier() *Route {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	var nameMatch *store.Model
-	var modelIDMatch *store.Model
-	for i := range r.models {
-		m := &r.models[i]
-		if !m.Enabled {
-			continue
-		}
-		if m.ID == classifierID {
-			return r.routeForModelLocked(m, classifierID)
-		}
-
-		name := m.Name
-		if name == "" {
-			name = m.ModelID
-		}
-		if nameMatch == nil && name == classifierID {
-			nameMatch = m
-		}
-		if modelIDMatch == nil && m.ModelID == classifierID {
-			modelIDMatch = m
-		}
-	}
-
-	if nameMatch != nil {
-		return r.routeForModelLocked(nameMatch, classifierID)
-	}
-	if modelIDMatch != nil {
-		return r.routeForModelLocked(modelIDMatch, classifierID)
+	if model := FindClassifierModel(r.models, classifierID); model != nil {
+		return r.routeForModelLocked(model, classifierID)
 	}
 	return nil
 }

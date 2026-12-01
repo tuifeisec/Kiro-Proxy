@@ -176,3 +176,27 @@ func TestClassifierPresetModelKeepsPriorityOverScopedMemory(t *testing.T) {
 		t.Fatalf("classifier preset route=%v, want preset-model", route)
 	}
 }
+
+func TestClassifierDisabledPresetUsesExistingFollowMainRouting(t *testing.T) {
+	s := classifierScopeServer(t)
+	if err := s.db.SetSetting("classifier_model_id", "preset-model"); err != nil {
+		t.Fatal(err)
+	}
+	model, err := s.db.GetModel("preset-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.Enabled = false
+	if err := s.db.UpdateModel(model); err != nil {
+		t.Fatal(err)
+	}
+	s.router.Reload()
+	s.rememberModelName(classifierScopePreflight("branch"), "branch-model")
+
+	for scope, want := range map[string]string{"branch": "branch-model", "new-branch": "classifier-fallback"} {
+		route := s.resolveClassifierRoute(classifierScopePreflight(scope))
+		if route == nil || route.Model.ID != want {
+			t.Fatalf("scope %q: classifier route=%v, want %s", scope, route, want)
+		}
+	}
+}

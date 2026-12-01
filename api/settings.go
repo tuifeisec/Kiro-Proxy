@@ -9,6 +9,7 @@ import (
 	"kiro-proxy/store"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	json "github.com/goccy/go-json"
@@ -49,8 +50,36 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, store.AutoRoutingStageFixedBackupSetting+" is reserved for the server")
 			return
 		}
-		if raw, ok := body[store.AutoRoutingSetting]; ok {
-			config, err := store.ParseAutoRoutingConfig(raw)
+		rawAuto, writesAuto := body[store.AutoRoutingSetting]
+		classifier, writesClassifier := body["classifier_model_id"]
+		checkClassifier := writesClassifier && classifier != "" && !router.IsClassifierDisabledSetting(classifier)
+		if writesAuto || writesClassifier {
+			s.routingConfigMu.Lock()
+			defer s.routingConfigMu.Unlock()
+		}
+		if checkClassifier {
+			current, err := s.router.GetClassifierSetting()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if classifier != current {
+				models, err := s.db.GetModels()
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				disabledID := slices.ContainsFunc(models, func(model store.Model) bool {
+					return model.ID == classifier && !model.Enabled
+				})
+				if classifier == "__typesafe__" || disabledID || router.FindClassifierModel(models, classifier) == nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("classifier model %q is disabled or unavailable", classifier))
+					return
+				}
+			}
+		}
+		if writesAuto {
+			config, err := store.ParseAutoRoutingConfig(rawAuto)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -59,8 +88,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "stage_fixed is read-only; explicitly migrate and save duty_fixed v2")
 				return
 			}
-			s.routingConfigMu.Lock()
-			defer s.routingConfigMu.Unlock()
 			models, err := s.db.GetModels()
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
@@ -100,7 +127,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if id, ok := body["active_model_id"]; ok {
 			_ = id // 不再需要 active model 概念
 		}
-		if _, ok := body[store.AutoRoutingSetting]; ok {
+		if writesAuto {
 			s.router.Reload()
 		}
 		writeOK(w, map[string]bool{"ok": true})
