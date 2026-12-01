@@ -32,7 +32,7 @@ const moreMenuRef = ref(null)
 const rangeMenuPanelRef = ref(null)
 const moreMenuPanelRef = ref(null)
 const selectedRangeLabel = ref('今天')
-const selectedRangeDays = ref(0)
+const selectedRangePreset = ref({ days: 0 })
 const rangeSummary = ref({
   total_requests: 0,
   total_errors: 0,
@@ -117,7 +117,7 @@ const rangeOptions = [
   { label: '最近 30 天', days: 29 },
 ]
 
-const displayedStats = computed(() => selectedRangeDays.value < 0 ? stats.value : rangeSummary.value)
+const displayedStats = computed(() => selectedRangePreset.value.days < 0 ? stats.value : rangeSummary.value)
 
 const cacheHitRate = computed(() => {
   const totalIn = Number(displayedStats.value.input_tokens || 0)
@@ -174,10 +174,9 @@ async function handleRefresh() {
 }
 
 function selectRange(option) {
-  const daysChanged = selectedRangeDays.value !== option.days
   selectedRangeLabel.value = option.label
-  selectedRangeDays.value = option.days
-  if (!daysChanged) usageRefreshKey.value++
+  // 重选同一个预设也会重置手动日期，并使此前的响应失效。
+  selectedRangePreset.value = { days: option.days }
   showRangeMenu.value = false
 }
 
@@ -188,12 +187,10 @@ function handleUsageSummary(summary) {
 function handleUsageRangeChange(value) {
   if (value.all) {
     selectedRangeLabel.value = '全部'
-    selectedRangeDays.value = -1
     return
   }
   const matched = rangeOptions.find((option) => value.start === statsDaysAgo(option.days) && value.end === statsDaysAgo(0))
   selectedRangeLabel.value = matched?.label || '自定义'
-  if (matched) selectedRangeDays.value = matched.days
 }
 
 function toggleRangeMenu() {
@@ -393,7 +390,7 @@ async function confirmClearStats() {
           </div>
           <UsageBreakdown
             :refresh-key="usageRefreshKey"
-            :days="selectedRangeDays"
+            :preset="selectedRangePreset"
             @summary="handleUsageSummary"
             @range-change="handleUsageRangeChange"
           />

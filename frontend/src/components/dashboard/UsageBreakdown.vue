@@ -1,30 +1,32 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useDailyStats } from '../../composables/useStats.js'
+import { getDailyStats } from '../../api/stats.js'
 import IconRefresh from '../icons/IconRefresh.vue'
 import { ALL_STATS_START_DATE, statsDaysAgo } from '../../utils/date.js'
 import { formatTokenRate, formatTokens, formatUsd } from '../../utils/format.js'
 
 const props = defineProps({
   refreshKey: { type: Number, default: 0 },
-  days: { type: Number, default: 0 },
+  preset: { type: Object, required: true },
 })
 const emit = defineEmits(['summary', 'range-change'])
-const { rows, loading, error, range, load } = useDailyStats()
+const rows = ref([])
+const range = ref({ start: '', end: '' })
+const loading = ref(false)
+const error = ref(null)
 const validationError = ref('')
-const isAllRange = computed(() => props.days < 0)
+const isAllRange = computed(() => props.preset.days < 0)
 
 const startDate = ref('')
 const endDate = ref('')
 let lastAutoStart = ''
 let lastAutoEnd = ''
-let refreshInFlight = false
 let refreshPending = false
 let refreshTimer = null
 let disposed = false
 
 function applyDaysRange() {
-  startDate.value = isAllRange.value ? ALL_STATS_START_DATE : statsDaysAgo(props.days)
+  startDate.value = isAllRange.value ? ALL_STATS_START_DATE : statsDaysAgo(props.preset.days)
   endDate.value = statsDaysAgo(0)
   lastAutoStart = startDate.value
   lastAutoEnd = endDate.value
@@ -32,13 +34,8 @@ function applyDaysRange() {
 
 function refreshTimerTick() {
   if (document.hidden) return
-  const nextStart = isAllRange.value ? ALL_STATS_START_DATE : statsDaysAgo(props.days)
-  const nextEnd = statsDaysAgo(0)
   if (startDate.value === lastAutoStart && endDate.value === lastAutoEnd) {
-    startDate.value = nextStart
-    endDate.value = nextEnd
-    lastAutoStart = nextStart
-    lastAutoEnd = nextEnd
+    applyDaysRange()
   }
   void refresh()
 }
@@ -50,27 +47,31 @@ function handleVisibilityChange() {
 applyDaysRange()
 
 async function refresh() {
-  if (refreshInFlight) {
+  if (loading.value) {
     refreshPending = true
     return
   }
-  if (startDate.value && endDate.value && startDate.value > endDate.value) {
+  const preset = props.preset
+  const start = startDate.value
+  const end = endDate.value
+  if (start && end && start > end) {
     validationError.value = '开始日期不能晚于结束日期'
     return
   }
   validationError.value = ''
-  refreshInFlight = true
+  const isCurrent = () => !disposed && preset === props.preset && start === startDate.value && end === endDate.value
+  loading.value = true
   try {
-    await load(startDate.value, endDate.value)
-    if (!error.value) {
-      emit('range-change', {
-        all: isAllRange.value,
-        start: range.value.start || startDate.value,
-        end: range.value.end || endDate.value,
-      })
-    }
+    const data = await getDailyStats(start, end)
+    if (!isCurrent()) return
+    rows.value = data.daily || []
+    range.value = { start: data.start, end: data.end }
+    error.value = null
+    emit('range-change', { all: preset.days < 0, start: data.start || start, end: data.end || end })
+  } catch (e) {
+    if (isCurrent()) error.value = e.message
   } finally {
-    refreshInFlight = false
+    loading.value = false
     if (!disposed && refreshPending) {
       refreshPending = false
       void refresh()
@@ -83,11 +84,11 @@ onMounted(() => {
   refreshTimer = setInterval(refreshTimerTick, 5000)
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
-watch(() => props.refreshKey, refresh)
-watch(() => props.days, async () => {
+watch(() => props.preset, () => {
   applyDaysRange()
-  await refresh()
+  void refresh()
 })
+watch(() => props.refreshKey, refresh)
 onBeforeUnmount(() => {
   disposed = true
   if (refreshTimer) clearInterval(refreshTimer)
