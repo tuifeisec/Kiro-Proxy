@@ -167,6 +167,8 @@ router.DetectProtocol 根据 Kiro 域名和路径识别请求：
 
 请求标识仍是 `auto`。规则只作用于 Kiro 的 Auto 主生成请求，不覆盖手动模型或独立 Classifier。旧 SDK 入口保留策略关闭时的兼容默认候选行为，该行为不适用于 raw Responses。Kiro 官方 Auto 的内部算法未公开；历史方案见 [Auto 官方说明与任务路由复核](2026-10-06-auto-task-routing.md)，当前行为以[无补丁 Auto 契约](2026-10-20-activity-driven-auto-routing.md)为准。
 
+Kiro runtime `/v1/responses` 转发原生 Responses 时，代理在终结 SSE 或完成的 JSON 响应中补齐 `usage["kiro:context_usage_percentage"]`，供 Kiro 自行判断是否压缩。上游已有有限数值时直接保留。补齐使用实际选中模型已配置的上下文窗口，以及上游报告的输入和输出 token 总和。Responses 的输入已包含缓存命中 token。计算结果最多为 100%，窗口或用量未知时沿用上游响应。公共 OpenAI 兼容入口沿用其独立的响应契约。
+
 价格配置以 `USD / 百万 Token` 为单位。本地估算积分为包含缓存读写和本地倍率的配置费用除以 `0.04 USD/Credit`；它不等于 Kiro 官方账单。管理界面 Credits 四舍五入显示两位小数，内部计算和累计保留原始精度；请求明细的 USD 费用分项显示六位小数。Kiro 用量接口返回本地自然月的累计积分，保留小数精度。旧库升级时在事务中备份并一次性转换历史积分；升级后不能混用旧版程序写入同一数据库。
 
 计算公式、日志证据、迁移与验证边界见 [Auto 路由与本地估算积分](2026-10-06-auto-credits.md)。

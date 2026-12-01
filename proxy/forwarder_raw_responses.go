@@ -38,6 +38,9 @@ func (f *Forwarder) ForwardRawResponses(req *http.Request, pre *Preflight, route
 	if req.Method != http.MethodPost {
 		return nil, fmt.Errorf("raw Responses requires POST")
 	}
+	if pre.Protocol == "kiro-runtime-responses" {
+		req = req.WithContext(context.WithValue(req.Context(), kiroRawContextUsageRequestKey{}, true))
+	}
 	if route.Group != nil {
 		// Keep the caller's protocol intact, including direct callers using openai.
 		rawPre := *pre
@@ -395,8 +398,19 @@ func (f *Forwarder) finalizeRawResponses(ctx context.Context, resp *http.Respons
 		}
 		return resp, nil
 	}
+	wireType := ""
+	if ctx != nil && ctx.Value(kiroRawContextUsageRequestKey{}) == true {
+		wireType = kiroRawContextUsageType(model, resp)
+	}
+	if groupBody, ok := resp.Body.(*leasedUpstreamBody); ok && wireType != "" {
+		// Buffered rewrites can exhaust the upstream before the client reads the body.
+		resp.Body, lease = groupBody.ReadCloser, groupBody.lease
+	}
 	usage.wrapResponseForModel(resp, model, endpoint, contentHook)
 	observed := newRawResponsesUsageBody(resp.Body, usage, resp.StatusCode, isSSEResponse(resp))
+	if wireType != "" {
+		observed.rewrite = newKiroRawContextUsage(resp, model.ContextWindow, wireType, func(raw []byte) { observed.observeRaw(raw, true) })
+	}
 	observed.lease = lease
 	observed.stats = f.stats
 	observed.model = model
@@ -570,6 +584,9 @@ func rawJSONNonEmpty(raw json.RawMessage) bool {
 
 type rawResponsesUsageBody struct {
 	io.ReadCloser
+	rewrite            *rawResponsesContextUsageBody
+	rewritePending     bool
+	terminalDelivered  bool
 	usage              *requestUsageRecorder
 	status             int
 	isSSE              bool
@@ -586,6 +603,7 @@ type rawResponsesUsageBody struct {
 	failure            bool
 	failureInfo        string
 	dropping           bool
+	sseAfterCR         bool
 	lease              *modelLease
 	finalized          bool
 	closeBeforeEOF     bool
@@ -618,28 +636,44 @@ func (b *rawResponsesUsageBody) watchContext(ctx context.Context) {
 }
 
 func (b *rawResponsesUsageBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	b.mu.Lock()
-	if !b.finalized {
-		if n > 0 {
-			if b.isSSE {
-				b.feedSSELocked(p[:n])
-			} else if len(b.jsonBody) < localCompatBodyLimit {
-				remaining := localCompatBodyLimit - len(b.jsonBody)
-				if remaining > n {
-					remaining = n
-				}
-				b.jsonBody = append(b.jsonBody, p[:remaining]...)
-			}
+	var n int
+	var err error
+	if b.rewrite != nil {
+		n, err = b.rewrite.Read(p)
+		if n > 0 && len(b.rewrite.pending) == 0 {
+			b.mu.Lock()
+			b.rewritePending = false
+			b.terminalDelivered = b.terminal
+			b.mu.Unlock()
 		}
+	} else {
+		n, err = b.ReadCloser.Read(p)
+		b.observeRaw(p[:n], false)
 	}
-	b.mu.Unlock()
 	if err == io.EOF {
 		b.finishEOF()
 	} else if err != nil {
 		b.finish(err.Error())
 	}
 	return n, err
+}
+
+func (b *rawResponsesUsageBody) observeRaw(raw []byte, pendingDelivery bool) {
+	if len(raw) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.finalized {
+		return
+	}
+	b.rewritePending = pendingDelivery
+	if b.isSSE {
+		b.feedSSELocked(raw)
+	} else {
+		remaining := min(len(raw), localCompatBodyLimit-len(b.jsonBody))
+		b.jsonBody = append(b.jsonBody, raw[:remaining]...)
+	}
 }
 
 func (b *rawResponsesUsageBody) Close() error {
@@ -649,7 +683,7 @@ func (b *rawResponsesUsageBody) Close() error {
 			if b.isSSE {
 				b.consumeSSEEventLocked()
 			}
-			if b.terminal && !b.failure {
+			if b.terminal && !b.failure && (!b.rewritePending || b.terminalDelivered) {
 				b.closeAfterTerminal = true
 			} else {
 				b.closeBeforeEOF = true
@@ -667,26 +701,29 @@ func (b *rawResponsesUsageBody) Close() error {
 
 func (b *rawResponsesUsageBody) feedSSELocked(data []byte) {
 	for len(data) > 0 {
-		if b.dropping {
-			newline := bytes.IndexByte(data, '\n')
-			if newline < 0 {
-				return
+		if b.sseAfterCR {
+			b.sseAfterCR = false
+			if data[0] == '\n' {
+				data = data[1:]
+				continue
 			}
-			b.dropping = false
-			data = data[newline+1:]
-			continue
 		}
-		newline := bytes.IndexByte(data, '\n')
+		newline := bytes.IndexAny(data, "\r\n")
 		if newline >= 0 {
-			if len(b.pending)+newline <= localCompatBodyLimit {
+			if !b.dropping && len(b.pending)+newline <= localCompatBodyLimit {
 				b.pending = append(b.pending, data[:newline]...)
 				b.consumeSSELineLocked(b.pending)
 			} else {
 				b.eventDataTooLarge = true
 			}
+			b.dropping = false
 			b.pending = nil
+			b.sseAfterCR = data[newline] == '\r'
 			data = data[newline+1:]
 			continue
+		}
+		if b.dropping {
+			return
 		}
 		if len(b.pending)+len(data) > localCompatBodyLimit {
 			b.pending = nil
@@ -700,7 +737,7 @@ func (b *rawResponsesUsageBody) feedSSELocked(data []byte) {
 }
 
 func (b *rawResponsesUsageBody) consumeSSELineLocked(line []byte) {
-	if len(bytes.TrimSuffix(line, []byte{'\r'})) == 0 {
+	if len(line) == 0 {
 		b.consumeSSEEventLocked()
 		return
 	}

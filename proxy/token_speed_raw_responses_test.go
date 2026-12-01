@@ -47,6 +47,7 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 		{"reasoning summary part snapshot", framed(`data: {"type":"response.reasoning_summary_part.done","part":{"type":"summary_text","text":"summary"}}`) + tool,
 			framed(complete(usage + "}")), "usage_missing", "reported_output", -1, 268, 1000, false},
 		{"normal visible", text, framed(complete(usage + details + "}")), "ok", "visible_output", 64, 268, 1000, false},
+		{"pure CR visible", strings.ReplaceAll(text, "\r\n", "\r"), strings.ReplaceAll(framed(complete(usage+details+"}")), "\r\n", "\r"), "ok", "visible_output", 64, 268, 1000, false},
 		{"explicit event name", text, "event: response.completed\r\n" + framed(`data: {"response":{"status":"completed",`+largeTools+usage+details+"}}}"),
 			"ok", "visible_output", 64, 268, 1000, false},
 		{"invalid bytes inside large snapshot", text, framed(complete(largeTools + `"ignored":[1,],` + usage + details + "}")),
@@ -134,8 +135,13 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 			}
 			readChunk(first)
 			if !tc.nonstream {
-				readChunk(tool)
-				readChunk(done)
+				if tc.name == "pure CR visible" {
+					readChunk(strings.ReplaceAll(tool, "\r\n", "\r"))
+					readChunk(strings.ReplaceAll(done, "\r\n", "\r"))
+				} else {
+					readChunk(tool)
+					readChunk(done)
+				}
 				// Split the terminal JSON and the CRLF event delimiter across reads.
 				readChunk(tc.terminal[:len(tc.terminal)/2])
 				readChunk(tc.terminal[len(tc.terminal)/2 : len(tc.terminal)-1])
@@ -173,7 +179,7 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 		samples += row.GenerationSpeedSamples
 		sum += row.GenerationSpeedSum
 	}
-	if samples != 5 || sum != 519 {
+	if samples != 6 || sum != 582 {
 		t.Fatalf("daily speed samples=%d sum=%f", samples, sum)
 	}
 }

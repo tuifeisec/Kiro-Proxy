@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"kiro-proxy/converter"
@@ -66,8 +67,22 @@ func autoGroupHealthFailures(f *Forwarder, model *store.Model) int {
 }
 
 func TestAutoGroupRawCapacityAndHTTPFallbackPreserveBody(t *testing.T) {
-	for _, reason := range []string{"capacity", "http_503"} {
-		t.Run(reason, func(t *testing.T) {
+	const multilineTerminal = "event: response.completed\ndata: {\"type\":\"response.completed\",\ndata: \"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"kiro:context_usage_percentage\":50}}}\n\n"
+	const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"
+	for _, tc := range []struct {
+		name, stream   string
+		kiro, retained bool
+	}{
+		{"capacity", autoGroupCompletedRaw, false, false},
+		{"http_503", autoGroupCompletedRaw, false, false},
+		{"kiro_context_usage", autoGroupCompletedRaw, true, false},
+		{"kiro_context_usage_CR", strings.ReplaceAll(delta+autoGroupCompletedRaw, "\n", "\r"), true, false},
+		{"kiro_context_usage_multiline_LF", multilineTerminal, true, true},
+		{"kiro_context_usage_multiline_CRLF", strings.ReplaceAll(multilineTerminal, "\n", "\r\n"), true, true},
+		{"kiro_context_usage_multiline_split_CRLF", strings.ReplaceAll(strings.Replace(multilineTerminal, `,"kiro:context_usage_percentage":50`, "", 1), "\n", "\r\n"), true, false},
+		{"kiro_context_usage_multiline_CR", strings.ReplaceAll(multilineTerminal, "\n", "\r"), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db := rawResponsesTestDB(t)
 			f, stats := rawResponsesTestForwarder(t, db)
 			first, second := autoGroupRawModels()
@@ -77,7 +92,7 @@ func TestAutoGroupRawCapacityAndHTTPFallbackPreserveBody(t *testing.T) {
 			route.CandidateGroups[second.ID] = fallback
 			route.Stages = []router.RouteStage{{GroupID: route.Group.ID, GroupName: route.Group.Name, Candidates: []*store.Model{first}}, {GroupID: fallback.ID, GroupName: fallback.Name, Candidates: []*store.Model{second}}}
 			var blocker *modelLease
-			if reason == "capacity" {
+			if tc.name == "capacity" {
 				var acquired bool
 				blocker, acquired = f.load.acquire(first.ID, 1)
 				if !acquired {
@@ -96,18 +111,27 @@ func TestAutoGroupRawCapacityAndHTTPFallbackPreserveBody(t *testing.T) {
 					return autoGroupMockResponse(req, http.StatusServiceUnavailable, io.NopCloser(strings.NewReader("temporarily unavailable"))), nil
 				}
 				outgoing, _ = io.ReadAll(req.Body)
-				return autoGroupMockResponse(req, http.StatusOK, io.NopCloser(strings.NewReader(autoGroupCompletedRaw))), nil
+				var source io.Reader = strings.NewReader(tc.stream)
+				if tc.name == "kiro_context_usage_multiline_split_CRLF" {
+					source = iotest.OneByteReader(source)
+				}
+				return autoGroupMockResponse(req, http.StatusOK, io.NopCloser(source)), nil
 			})}
 			const body = `{"model":"auto","input":[{"type":"function_call_output","call_id":"c1","output":"done"}],"reasoning":{"effort":"max","summary":"auto"},"prompt_cache_key":"stable","extension":{"number":9007199254740993}}`
 			req := httptest.NewRequest(http.MethodPost, "http://runtime.local/v1/responses", strings.NewReader(body))
 			pre := rawResponsesTestPre(db, nil, req.URL.Path, body)
 			pre.SourceModel = "auto"
 			pre.Conv = &converter.ParsedConversation{ModelID: "auto", ConversationID: "raw-conversation", ReasoningEffort: "max"}
+			if tc.kiro {
+				pre.Protocol = "kiro-runtime-responses"
+				first.ContextWindow, second.ContextWindow = 10, 20
+			}
+			callerProtocol := pre.Protocol
 			resp, err := f.ForwardRawResponses(req, pre, route, autoGroupMockLogger(t))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if route.Model.ID != second.ID || pre.Protocol != "openai" {
+			if route.Model.ID != second.ID || pre.Protocol != callerProtocol {
 				t.Fatal("group selection or caller protocol changed incorrectly")
 			}
 			if got := f.affinity.get(route.Group.ID, "raw-conversation", time.Now()); got != "" {
@@ -122,7 +146,12 @@ func TestAutoGroupRawCapacityAndHTTPFallbackPreserveBody(t *testing.T) {
 			}
 			_ = resp.Body.Close()
 			_ = resp.Body.Close()
-			if string(data) != autoGroupCompletedRaw {
+			if tc.kiro {
+				if !bytes.Contains(data, []byte(`"kiro:context_usage_percentage":50`)) {
+					t.Fatalf("fallback context must use the selected model's window: %s", data)
+				}
+			}
+			if (!tc.kiro || tc.retained) && string(data) != tc.stream {
 				t.Fatal("raw response changed")
 			}
 			for _, field := range []string{`"model":"gpt-second"`, `"effort":"high"`, `"summary":"auto"`, `"prompt_cache_key":"stable"`, `9007199254740993`, `"function_call_output"`} {
@@ -134,7 +163,7 @@ func TestAutoGroupRawCapacityAndHTTPFallbackPreserveBody(t *testing.T) {
 			if len(calls) == 0 || calls[len(calls)-1] != "second.invalid" {
 				t.Fatal("second candidate was not called")
 			}
-			if reason == "capacity" && len(calls) != 1 {
+			if tc.name == "capacity" && len(calls) != 1 {
 				t.Fatal("full candidate was contacted")
 			}
 			for _, host := range calls[:len(calls)-1] {
@@ -146,7 +175,7 @@ func TestAutoGroupRawCapacityAndHTTPFallbackPreserveBody(t *testing.T) {
 			if f.load.snapshot()[second.ID] != 0 || len(rawResponsesUsageItems(t, db)) != 1 {
 				t.Fatal("lease or usage finalized incorrectly")
 			}
-			if got := stats.Snapshot(); got.TotalRequests != 1 || got.TotalErrors != 0 {
+			if got := stats.Snapshot(); got.TotalRequests != 1 || got.TotalErrors != 0 || got.InputTokens != 7 || got.OutputTokens != 3 {
 				t.Fatalf("stats = %+v", got)
 			}
 			if got := f.affinity.get(route.Group.ID, "raw-conversation", time.Now()); got != second.ID {

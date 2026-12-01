@@ -84,6 +84,7 @@ type contentMetrics struct {
 
 	line         []byte
 	lineTooLarge bool
+	lineAfterCR  bool
 	eventType    string
 	data         []byte
 	dataTooLarge bool
@@ -198,13 +199,21 @@ func (m *contentMetrics) consumeAt(p []byte, now time.Time) {
 
 	m.mu.Lock()
 	for len(p) > 0 {
-		idx := bytes.IndexByte(p, '\n')
+		if m.lineAfterCR {
+			m.lineAfterCR = false
+			if p[0] == '\n' {
+				p = p[1:]
+				continue
+			}
+		}
+		idx := bytes.IndexAny(p, "\r\n")
 		if idx < 0 {
 			m.appendLineLocked(p)
 			break
 		}
 		m.appendLineLocked(p[:idx])
 		m.finishLineLocked(now)
+		m.lineAfterCR = p[idx] == '\r'
 		p = p[idx+1:]
 	}
 	hook := m.takeFirstContentHookLocked()
@@ -238,7 +247,6 @@ func (m *contentMetrics) finishLineLocked(now time.Time) {
 		m.dataTooLarge = true
 		return
 	}
-	line = bytes.TrimSuffix(line, []byte{'\r'})
 	if len(line) == 0 {
 		m.finishEventLocked(now)
 		return
