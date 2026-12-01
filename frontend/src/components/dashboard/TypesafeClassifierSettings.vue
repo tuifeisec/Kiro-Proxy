@@ -55,7 +55,9 @@ async function save() {
   emit('busy', true)
   errorMessage.value = ''
   const submittedKey = config.value.api_key
-  const payload = { ...config.value, api_key: submittedKey }
+  const payload = { ...config.value }
+  delete payload.enabled
+  if (submittedKey === '' && JSON.parse(snapshot.value).api_key === '') delete payload.api_key
 
   try {
     await updateSettings({ [TYPESAFE_SETTINGS_KEY]: JSON.stringify(payload) })

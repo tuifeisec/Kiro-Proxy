@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"kiro-proxy/router"
 	"kiro-proxy/store"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -81,22 +82,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			body[store.AutoRoutingSetting] = string(normalized)
 		}
-		if raw, ok := body[store.TypesafeClassifierSetting]; ok {
-			normalized, err := prepareTypesafeConfigForWrite(s.db, raw)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, safeTypesafeConfigError(raw, err))
-				return
+		var typesafeErr error
+		rawTypesafe := body[store.TypesafeClassifierSetting]
+		if err := s.db.SetAPISettings(body, func(current string) (string, error) {
+			normalized, err := prepareTypesafeConfigForWrite(current, rawTypesafe)
+			typesafeErr = err
+			return normalized, err
+		}); err != nil {
+			if typesafeErr != nil {
+				writeError(w, http.StatusBadRequest, safeTypesafeConfigError(rawTypesafe, typesafeErr))
+			} else {
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
-			body[store.TypesafeClassifierSetting] = normalized
-		}
-		var saveErr error
-		if _, writesAuto := body[store.AutoRoutingSetting]; writesAuto {
-			saveErr = s.db.SetSettingsWithAutoRoutingMigration(body)
-		} else {
-			saveErr = s.db.SetSettings(body)
-		}
-		if saveErr != nil {
-			writeError(w, http.StatusInternalServerError, saveErr.Error())
 			return
 		}
 		// 如果修改了 active_mapping_id，同步更新路由器
@@ -113,25 +110,30 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func prepareTypesafeConfigForWrite(db *store.DB, raw string) (string, error) {
+func prepareTypesafeConfigForWrite(storedRaw, raw string) (string, error) {
 	fields := make(map[string]json.RawMessage)
 	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		return "", fmt.Errorf("invalid configuration: %w", err)
 	}
+	if fields == nil {
+		return "", fmt.Errorf("configuration must be a JSON object")
+	}
+	var requestedKey string
 	if keyRaw, ok := fields["api_key"]; ok {
-		var requestedKey string
 		if err := json.Unmarshal(keyRaw, &requestedKey); err != nil {
 			return "", fmt.Errorf("invalid api_key: %w", err)
 		}
+	}
+	_, writesMode := fields["enabled"]
+	// The form omits enabled and the selector sends only enabled. Older clients
+	// sending both mode and parameters still replace the full configuration.
+	merge := !writesMode || len(fields) == 1
+	if merge || requestedKey == store.TypesafeAPIKeyMask {
+		storedConfig, err := store.ParseTypesafeClassifierConfig(storedRaw)
+		if err != nil {
+			return "", fmt.Errorf("%s", safeTypesafeConfigError(storedRaw, err))
+		}
 		if requestedKey == store.TypesafeAPIKeyMask {
-			storedRaw, err := db.GetSetting(store.TypesafeClassifierSetting)
-			if err != nil {
-				return "", err
-			}
-			storedConfig, err := store.ParseTypesafeClassifierConfig(storedRaw)
-			if err != nil {
-				return "", fmt.Errorf("%s", safeTypesafeConfigError(storedRaw, err))
-			}
 			if storedConfig.APIKey == "" {
 				return "", fmt.Errorf("api_key masked placeholder cannot be used when no API key is stored")
 			}
@@ -140,6 +142,18 @@ func prepareTypesafeConfigForWrite(db *store.DB, raw string) (string, error) {
 				return "", err
 			}
 			fields["api_key"] = restoredKey
+		}
+		if merge {
+			storedJSON, err := json.Marshal(storedConfig)
+			if err != nil {
+				return "", err
+			}
+			var merged map[string]json.RawMessage
+			if err := json.Unmarshal(storedJSON, &merged); err != nil {
+				return "", err
+			}
+			maps.Copy(merged, fields)
+			fields = merged
 		}
 	}
 	requestConfig, err := json.Marshal(fields)

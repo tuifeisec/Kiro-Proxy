@@ -118,14 +118,9 @@ async function save() {
   saving.value = true
   saved.value = false
   const submittedChoice = classifierChoice.value
-  let latestSettings
-  let latestConfig
 
   try {
-    // 先读取最新完整配置，避免旧表单快照覆盖较新的配置字段。
-    latestSettings = await getSettings()
-    latestConfig = parseTypesafeConfig(latestSettings)
-    updateSettingsSummary(latestSettings)
+    updateSettingsSummary(await getSettings())
   } catch (error) {
     const originalError = error?.message || '保存高级设置失败'
     preserveDraftAfterUnknown ||= choiceDirty.value
@@ -138,18 +133,11 @@ async function save() {
   }
 
   try {
-    if (submittedChoice === TYPESAFE_CLASSIFIER_CHOICE) {
-      latestConfig.enabled = true
-      await updateSettings({
-        [TYPESAFE_SETTINGS_KEY]: JSON.stringify(latestConfig),
-      })
-    } else {
-      latestConfig.enabled = false
-      await updateSettings({
-        classifier_model_id: submittedChoice,
-        [TYPESAFE_SETTINGS_KEY]: JSON.stringify(latestConfig),
-      })
-    }
+    const enabled = submittedChoice === TYPESAFE_CLASSIFIER_CHOICE
+    await updateSettings({
+      ...(enabled ? {} : { classifier_model_id: submittedChoice }),
+      [TYPESAFE_SETTINGS_KEY]: JSON.stringify({ enabled }),
+    })
   } catch (error) {
     const originalError = error?.message || '保存高级设置失败'
     const rereadSucceeded = await reloadSettings({ preserveDraft: true })

@@ -12,9 +12,11 @@
 
 ## 数据与事务
 
-复用 `typesafe_classifier_config.enabled` 和 `classifier_model_id`，不增加后端选择状态。Key 的 `****` 保留、空清除、新值替换契约保持。参数弹窗只提交 `typesafe_classifier_config`，保持其当前已保存的 `enabled`。
+复用 `typesafe_classifier_config.enabled` 和 `classifier_model_id`。参数弹窗只提交 `typesafe_classifier_config` 的参数字段，首页选择只提交其中的 `enabled`。设置 API 将省略 `enabled` 或只包含 `enabled` 的对象按字段合并到当前配置，包含 `enabled` 和参数的旧请求仍可提交完整配置。合并与写入使用同一个 SQLite 事务，并发提交时参数和分类选择各自生效。
 
-选择普通项并关闭 Typesafe 时，两项设置必须在一个 PUT 中、同一数据库事务内写入；任意写入失败全部回滚。设置 API 继续先验证并规范化所有请求字段，再通过 store 层批量设置事务提交，成功后执行现有 Router reload。此改动不改变设置 API 格式或成功语义；同时修复多键写入可能只成功一部分的问题。
+Key 的 `****` 在事务内保留当前已保存的 Key，明确提交空值会清除 Key，新值会替换 Key。弹窗加载时 Key 为空且用户未填写时，省略 Key 字段，以保留打开弹窗后其他页面保存的 Key。Typesafe 已启用时仍要求有效 Key。
+
+选择普通项并关闭 Typesafe 时，两项设置在同一个 PUT 和同一个数据库事务内写入。任意校验或写入失败时全部回滚。Auto 设置继续在原有写入保护下完成校验、迁移和 Router reload。
 
 不改变 Auto 主请求的选模、Typesafe 请求识别、计费、协议或模型统计。不部署、启动候选、调用真实收费接口、写真实运行数据库或截图。
 

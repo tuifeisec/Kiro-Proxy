@@ -1,11 +1,99 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
 	"kiro-proxy/store"
 )
+
+func TestTypesafeParameterSavePreservesLatestClassifierMode(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		initial     string
+		mode        string
+		params      string
+		legacyModel string
+		enabled     bool
+	}{
+		{
+			name:        "Typesafe to disabled",
+			initial:     `{"enabled":true,"api_key":"old-key","model":"before"}`,
+			mode:        `{"enabled":false}`,
+			params:      `{"api_key":"****","model":"after"}`,
+			legacyModel: "__disabled__",
+		},
+		{
+			name:        "disabled to Typesafe",
+			initial:     `{"enabled":false,"api_key":"old-key","model":"before"}`,
+			mode:        `{"enabled":true}`,
+			params:      `{"model":"after"}`,
+			legacyModel: "__disabled__",
+			enabled:     true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, server := newTypesafeSettingsTestServer(t)
+			if err := db.SetSetting(store.TypesafeClassifierSetting, tc.initial); err != nil {
+				t.Fatal(err)
+			}
+			status, settings, body := getTypesafeSettings(t, server)
+			var opened store.TypesafeClassifierConfig
+			if status != http.StatusOK || json.Unmarshal([]byte(settings[store.TypesafeClassifierSetting]), &opened) != nil || opened.Enabled == tc.enabled || opened.APIKey != "****" {
+				t.Fatalf("opened form: status=%d body=%s", status, body)
+			}
+
+			// Another client rotates the key and saves the opposite selection.
+			if status := putTypesafeSettings(t, server, `{"api_key":"current-key"}`, nil); status != http.StatusOK {
+				t.Fatalf("rotate key: status=%d", status)
+			}
+			if status := putTypesafeSettings(t, server, tc.mode, map[string]string{"classifier_model_id": tc.legacyModel}); status != http.StatusOK {
+				t.Fatalf("save classifier mode: status=%d", status)
+			}
+			if status := putTypesafeSettings(t, server, tc.params, nil); status != http.StatusOK {
+				t.Fatalf("save parameters from open form: status=%d", status)
+			}
+
+			assertTypesafeSettings(t, db, tc.enabled, "after", "current-key", tc.legacyModel)
+		})
+	}
+}
+
+func TestTypesafeParameterAndModeWritesCanOverlap(t *testing.T) {
+	db, server := newTypesafeSettingsTestServer(t)
+	if err := db.SetSetting(store.TypesafeClassifierSetting, `{"enabled":true,"api_key":"before-key","model":"before"}`); err != nil {
+		t.Fatal(err)
+	}
+	parameters := make(chan int, 1)
+	selection := make(chan int, 1)
+	start := make(chan struct{})
+	go func() {
+		<-start
+		parameters <- putTypesafeSettings(t, server, `{"api_key":"after-key","model":"after"}`, nil)
+	}()
+	go func() {
+		<-start
+		selection <- putTypesafeSettings(t, server, `{"enabled":false}`, map[string]string{"classifier_model_id": "__disabled__"})
+	}()
+	close(start)
+	if paramStatus, selectionStatus := <-parameters, <-selection; paramStatus != http.StatusOK || selectionStatus != http.StatusOK {
+		t.Fatalf("concurrent save statuses: parameters=%d selection=%d", paramStatus, selectionStatus)
+	}
+	assertTypesafeSettings(t, db, false, "after", "after-key", "__disabled__")
+}
+
+func assertTypesafeSettings(t *testing.T, db *store.DB, wantEnabled bool, wantModel, wantKey, wantLegacyModel string) {
+	t.Helper()
+	settings, err := db.GetAllSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := store.ParseTypesafeClassifierConfig(settings[store.TypesafeClassifierSetting])
+	if err != nil || config.Enabled != wantEnabled || config.Model != wantModel || config.APIKey != wantKey || settings["classifier_model_id"] != wantLegacyModel {
+		t.Fatalf("stored config=%#v legacy=%q error=%v", config, settings["classifier_model_id"], err)
+	}
+}
 
 func TestClassifierSelectionPutDisablesTypesafeAndPreservesConfig(t *testing.T) {
 	db, server := newTypesafeSettingsTestServer(t)

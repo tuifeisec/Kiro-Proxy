@@ -7,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
-	"time"
 )
 
 const AutoRoutingSetting = "auto_routing_config"
@@ -18,55 +16,32 @@ const AutoRoutingStageFixedBackupSetting = "auto_routing_config_stage_fixed_back
 // SetSettingsWithAutoRoutingMigration saves a v2 configuration together with
 // the first exact legacy stage_fixed value in one settings transaction.
 func (db *DB) SetSettingsWithAutoRoutingMigration(settings map[string]string) error {
-	if _, supplied := settings[AutoRoutingStageFixedBackupSetting]; supplied {
-		return fmt.Errorf("%s is reserved for the server", AutoRoutingStageFixedBackupSetting)
+	return db.SetAPISettings(settings, nil)
+}
+
+func prepareAutoRoutingMigration(tx *sql.Tx, values map[string]string) error {
+	var previousRaw string
+	err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, AutoRoutingSetting).Scan(&previousRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	values := make(map[string]string, len(settings)+1)
-	for key, value := range settings {
-		values[key] = value
-	}
-	tx, err := db.conn.Begin()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	if _, writesAuto := values[AutoRoutingSetting]; writesAuto {
-		var previousRaw string
-		err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, AutoRoutingSetting).Scan(&previousRaw)
-		if err == nil {
-			previous, parseErr := ParseAutoRoutingConfig(previousRaw)
-			if parseErr == nil && previous.Mode == AutoRoutingModeStageFixed {
-				var existingBackup string
-				backupErr := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, AutoRoutingStageFixedBackupSetting).Scan(&existingBackup)
-				if errors.Is(backupErr, sql.ErrNoRows) {
-					values[AutoRoutingStageFixedBackupSetting] = previousRaw
-				} else if backupErr != nil {
-					return backupErr
-				}
-			} else if parseErr != nil {
-				return fmt.Errorf("read existing Auto configuration before migration: %w", parseErr)
-			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+	previous, err := ParseAutoRoutingConfig(previousRaw)
+	if err != nil {
+		return fmt.Errorf("read existing Auto configuration before migration: %w", err)
 	}
-
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
+	if previous.Mode != AutoRoutingModeStageFixed {
+		return nil
 	}
-	sort.Strings(keys)
-	const upsertSQL = `
-		INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-	`
-	for _, key := range keys {
-		if _, err := tx.Exec(upsertSQL, key, values[key], time.Now().UTC().Format(time.RFC3339)); err != nil {
-			return err
-		}
+	var existingBackup string
+	err = tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, AutoRoutingStageFixedBackupSetting).Scan(&existingBackup)
+	if errors.Is(err, sql.ErrNoRows) {
+		values[AutoRoutingStageFixedBackupSetting] = previousRaw
+		return nil
 	}
-	return tx.Commit()
+	return err
 }
 
 const (

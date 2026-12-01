@@ -20,8 +20,9 @@ const server = createServer(async (request, response) => {
     return
   }
   try {
+    const content = await readFile(path)
     response.writeHead(200, { 'Content-Type': contentTypes[extname(path)] || 'application/octet-stream' })
-    response.end(await readFile(path))
+    response.end(content)
   } catch {
     response.writeHead(404).end()
   }
@@ -70,18 +71,23 @@ async function fixture({ models = upstreamModels, settings = {}, failModels = fa
         state.writes.push(payload)
         if (state.holdPut) await state.holdPut
         const submittedConfig = payload.typesafe_classifier_config ? JSON.parse(payload.typesafe_classifier_config) : null
+        const currentConfig = JSON.parse(state.settings.typesafe_classifier_config)
+        const nextConfig = submittedConfig && (!Object.hasOwn(submittedConfig, 'enabled') || Object.keys(submittedConfig).length === 1
+          ? { ...currentConfig, ...submittedConfig } : submittedConfig)
         if (state.failPut) {
           status = 400
           data = { error: 'Mock 保存失败' }
-        } else if (submittedConfig?.enabled && !submittedConfig.api_key) {
+        } else if (nextConfig?.api_key === '****' && !currentConfig.api_key) {
+          status = 400
+          data = { error: 'api_key masked placeholder cannot be used when no API key is stored' }
+        } else if (nextConfig?.enabled && !nextConfig.api_key) {
           status = 400
           data = { error: 'api_key is required when Typesafe classifier is enabled' }
         } else {
           Object.assign(state.settings, payload)
-          if (payload.typesafe_classifier_config) {
-            const config = JSON.parse(payload.typesafe_classifier_config)
-            config.api_key = config.api_key ? '****' : ''
-            state.settings.typesafe_classifier_config = JSON.stringify(config)
+          if (nextConfig) {
+            nextConfig.api_key = nextConfig.api_key ? '****' : ''
+            state.settings.typesafe_classifier_config = JSON.stringify(nextConfig)
           }
           if (state.failReadAfterPut) state.failGet++
         }
@@ -468,6 +474,47 @@ try {
     assert.deepEqual(Object.keys(state.writes[1]), ['typesafe_classifier_config'])
     assert.equal(state.writes.some((payload) => payload.classifier_model_id === '__typesafe__'), false)
     await end(f)
+  })
+
+  await test('另一页面切换分类模式后旧 Typesafe 参数弹窗保留最新选择', async () => {
+    for (const enabled of [true, false]) {
+      const config = { ...typesafeDefaults(), enabled, api_key: enabled ? '****' : '' }
+      const f = await fixture({ settings: { typesafe_classifier_config: JSON.stringify(config) } })
+      const { page, state, context } = f
+      const otherPage = await context.newPage()
+      otherPage.on('pageerror', (error) => state.errors.push(error.message))
+      await Promise.all([page.goto(origin), otherPage.goto(origin)])
+
+      await chooseTypesafe(page)
+      await page.getByRole('button', { name: '设置 Typesafe', exact: true }).click()
+      const dialog = typesafeDialog(page)
+      await dialog.getByLabel('模型', { exact: true }).fill('jev-from-open-dialog')
+
+      if (enabled) {
+        await classifierChoice(otherPage).selectOption('__disabled__')
+      } else {
+        await chooseTypesafe(otherPage)
+        await otherPage.getByRole('button', { name: '设置 Typesafe', exact: true }).click()
+        const otherDialog = typesafeDialog(otherPage)
+        await otherDialog.getByLabel('API Key').fill('mock-other-page-key')
+        await otherDialog.getByRole('button', { name: '保存 Typesafe 设置', exact: true }).click()
+        await hidden(otherDialog)
+      }
+      await otherPage.getByRole('button', { name: '保存设置', exact: true }).click()
+      await visible(otherPage.getByRole('button', { name: '✓ 已保存', exact: true }))
+      assert.deepEqual(JSON.parse(state.writes.at(-1).typesafe_classifier_config), { enabled: !enabled })
+
+      await dialog.getByRole('button', { name: '保存 Typesafe 设置', exact: true }).click()
+      await hidden(dialog)
+      const submitted = JSON.parse(state.writes.at(-1).typesafe_classifier_config)
+      assert.equal(Object.hasOwn(submitted, 'enabled'), false)
+      assert.equal(submitted.api_key, enabled ? '****' : undefined)
+      assert.deepEqual(JSON.parse(state.settings.typesafe_classifier_config), {
+        ...config, enabled: !enabled, model: 'jev-from-open-dialog', api_key: '****',
+      })
+      assert.equal(state.settings.classifier_model_id, enabled ? '__disabled__' : '')
+      await end(f)
+    }
   })
 
   await test('跟随与禁用选项保存同步关闭Typesafe、Auto配置不变', async () => {
