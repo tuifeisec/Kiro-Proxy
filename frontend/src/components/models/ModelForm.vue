@@ -72,13 +72,24 @@ const focusedUpstreamIndex = ref(0)
 const initialSnapshot = ref('')
 const discardConfirmVisible = ref(false)
 let lastFocused = null
+let editSession = 0
 
 const isDirty = computed(() => Boolean(initialSnapshot.value) && JSON.stringify(form.value) !== initialSnapshot.value)
 
-watch(() => props.visible, (val) => {
-  if (val) {
-    lastFocused = document.activeElement
-    loadingModel.value = true
+watch([() => props.visible, () => props.model], ([visible], [wasVisible]) => {
+  const session = ++editSession
+  oauthLoading.value = false
+  oauthAuthUrl.value = ''
+  oauthCallbackUrl.value = ''
+  oauthError.value = ''
+  discardConfirmVisible.value = false
+  initialSnapshot.value = ''
+  loadingModel.value = visible
+  if (visible) {
+    if (!wasVisible) {
+      lastFocused = document.activeElement
+      document.addEventListener('keydown', onKeydown)
+    }
     if (props.model) {
       form.value = { ...defaultForm(), ...props.model }
       form.value.supported_reasoning_efforts = sortReasoningEfforts(props.model.supported_reasoning_efforts)
@@ -87,25 +98,23 @@ watch(() => props.visible, (val) => {
       form.value = defaultForm()
     }
     showKey.value = false
-    oauthAuthUrl.value = ''
-    oauthCallbackUrl.value = ''
-    oauthError.value = ''
     resetUpstreamModels()
-    document.addEventListener('keydown', onKeydown)
     nextTick(() => {
+      if (session !== editSession) return
       initialSnapshot.value = JSON.stringify(form.value)
       modalRef.value?.querySelector('input, select, textarea')?.focus()
       loadingModel.value = false
     })
   } else {
     document.removeEventListener('keydown', onKeydown)
-    discardConfirmVisible.value = false
-    initialSnapshot.value = ''
     lastFocused?.focus?.()
   }
 })
 
-onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
+onBeforeUnmount(() => {
+  editSession += 1
+  document.removeEventListener('keydown', onKeydown)
+})
 
 function trapFocus(event, container) {
   if (event.key !== 'Tab' || !container) return
@@ -439,28 +448,32 @@ function closeUpstreamModelsDialog() {
 }
 
 async function handleStartOAuth() {
-  if (oauthLoading.value) return
+  if (!props.visible || oauthLoading.value) return
+  const session = editSession
   oauthLoading.value = true
   oauthError.value = ''
   try {
     const data = await startCodexOAuth()
+    if (session !== editSession) return
     oauthAuthUrl.value = data.auth_url || ''
     if (oauthAuthUrl.value) {
       window.open(oauthAuthUrl.value, '_blank', 'noopener,noreferrer')
     }
   } catch (e) {
-    oauthError.value = e?.message || '创建 Codex 授权链接失败'
+    if (session === editSession) oauthError.value = e?.message || '创建 Codex 授权链接失败'
   } finally {
-    oauthLoading.value = false
+    if (session === editSession) oauthLoading.value = false
   }
 }
 
 async function handleExchangeOAuth() {
-  if (oauthLoading.value) return
+  if (!props.visible || oauthLoading.value) return
+  const session = editSession
   oauthLoading.value = true
   oauthError.value = ''
   try {
     const data = await exchangeCodexOAuth(oauthCallbackUrl.value, form.value.proxy_url)
+    if (session !== editSession) return
     const payload = {
       access_token: data.access_token,
       refresh_token: data.refresh_token,
@@ -469,9 +482,9 @@ async function handleExchangeOAuth() {
     form.value.refresh_token = JSON.stringify(payload, null, 2)
     oauthCallbackUrl.value = ''
   } catch (e) {
-    oauthError.value = e?.message || 'Codex 授权回调处理失败'
+    if (session === editSession) oauthError.value = e?.message || 'Codex 授权回调处理失败'
   } finally {
-    oauthLoading.value = false
+    if (session === editSession) oauthLoading.value = false
   }
 }
 </script>
