@@ -380,7 +380,6 @@ onBeforeUnmount(() => {
         <div class="flex items-center justify-between border-b border-primary-tint-line bg-primary-tint px-3 py-2">
           <div>
             <h2 class="text-[14px] font-semibold text-primary-fg">{{ selectedDate }} 日志详情</h2>
-            <p class="mt-0.5 text-[12px] text-ink-3">上方保留按模型统计，下方展示该统计日期对应 JSONL 真实请求日志</p>
           </div>
           <button class="h-7 rounded-lg border border-primary-tint-line bg-surface px-2.5 text-[12px] font-medium text-primary-fg hover:bg-hover" @click="closeSelectedDate">收起</button>
         </div>
@@ -422,14 +421,14 @@ onBeforeUnmount(() => {
             <div class="flex items-center justify-between border-b border-primary-tint-line bg-surface-2 px-3 py-2">
               <div>
                 <h3 class="text-[12px] font-semibold text-primary-fg">请求日志</h3>
-                <p class="mt-0.5 text-[11px] text-ink-3">按 JSONL 文件读取，最多显示最近 200 条</p>
+                <p class="mt-0.5 text-[11px] text-ink-3">仅查询当前 JSONL 日志文件，最多显示该日期最近 200 条。较早的日志可能已归档。</p>
               </div>
               <span class="rounded-full bg-surface px-2 py-0.5 text-[11px] text-ink-3 ring-1 ring-primary-ring">{{ logsLoading ? '读取中' : `${selectedDateLogs.length} 条` }}</span>
             </div>
 
             <div v-if="logsLoading" class="motion-appear py-8 text-center text-[12px] text-ink-3">正在读取日志...</div>
             <div v-else-if="logsError" class="motion-appear m-3 rounded-lg border border-danger-tint-line bg-danger-tint px-3 py-2 text-[12px] text-danger">日志加载失败：{{ logsError }}</div>
-            <div v-else-if="selectedDateLogs.length === 0" class="motion-appear py-8 text-center text-[12px] text-ink-3">该日期暂无可展示日志</div>
+            <div v-else-if="selectedDateLogs.length === 0" class="motion-appear py-8 text-center text-[12px] text-ink-3">当前日志文件中没有该日期的记录</div>
             <div v-else class="max-h-[360px] overflow-auto">
               <table class="w-full min-w-[980px] text-[12px]">
                 <thead class="sticky top-0 z-10">
