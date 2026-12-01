@@ -60,6 +60,7 @@ func ParseKiroRawResponsesRouting(body []byte) (*ParsedConversation, error) {
 	if err != nil {
 		return nil, errors.New("raw Responses agent mode metadata must be a string")
 	}
+	agentTaskType, taskTypeErr := optionalRawString(metadata, "kiro:agent_task_type")
 	continuationID, continuationProvenance, err := rawAgentContinuation(metadata)
 	if err != nil {
 		return nil, errors.New("raw Responses continuation metadata is invalid")
@@ -88,25 +89,61 @@ func ParseKiroRawResponsesRouting(body []byte) (*ParsedConversation, error) {
 		return nil, errors.New("raw Responses reasoning effort is unsupported")
 	}
 
-	hasImages, err := rawResponsesHasImages(input)
+	var tail map[string]json.RawMessage
+	if len(input) > 0 {
+		tail, _ = decodeRawJSONObject(input[len(input)-1])
+	}
+	hasImages, err := rawResponsesHasImages(input, tail)
 	if err != nil {
 		return nil, err
 	}
 
 	agentMode = strings.TrimSpace(agentMode)
+	agentTaskType = strings.TrimSpace(agentTaskType)
 	continuationID = strings.TrimSpace(continuationID)
 	return &ParsedConversation{
 		ModelID:                     model,
 		ConversationID:              conversationID,
 		AgentMode:                   agentMode,
+		AgentTaskType:               agentTaskType,
+		ExcludeConversationTask:     taskTypeErr != nil || excludeTaskRoot(metadata["kiro:root_conversation_id"], conversationID),
 		AgentContinuationID:         continuationID,
 		AgentContinuationProvenance: continuationProvenance,
 		PromptAffinityKey:           conversationID,
 		ContinuationStateKey:        buildContinuationStateKey(conversationID, agentMode, continuationID),
 		ReasoningEffort:             effort,
+		CurrentContent:              rawResponsesUserText(tail),
 		CurrentToolContinuation:     currentToolContinuation,
 		RawResponsesHasImages:       hasImages,
 	}, nil
+}
+
+// Kiro puts the current user message last. With attachments its first block
+// holds the user's text; later blocks can contain attached document content.
+func rawResponsesUserText(tail map[string]json.RawMessage) string {
+	role, _ := optionalRawString(tail, "role")
+	kind, err := optionalRawString(tail, "type")
+	if role != "user" || err != nil || (kind != "" && kind != "message") {
+		return ""
+	}
+	content := bytes.TrimSpace(tail["content"])
+	if len(content) == 0 {
+		return ""
+	}
+	if content[0] == '"' {
+		value, _ := decodeRawString(content)
+		return value
+	}
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	first, err := decoder.Token()
+	if err != nil || first != json.Delim('[') || !decoder.More() {
+		return ""
+	}
+	var block struct{ Type, Text string }
+	if decoder.Decode(&block) == nil && block.Type == "input_text" {
+		return block.Text
+	}
+	return ""
 }
 
 // rawAgentContinuation reads Kiro's native continuation identity while
@@ -250,11 +287,11 @@ func rawResponsesReasoningEffort(root map[string]json.RawMessage) (string, error
 	return decodeRawString(effortRaw)
 }
 
-func rawResponsesHasImages(input []json.RawMessage) (bool, error) {
-	for _, item := range input {
-		fields, err := decodeRawJSONObject(item)
-		if err != nil {
-			continue
+func rawResponsesHasImages(input []json.RawMessage, tail map[string]json.RawMessage) (bool, error) {
+	for i, item := range input {
+		fields := tail
+		if i != len(input)-1 || tail == nil {
+			fields, _ = decodeRawJSONObject(item)
 		}
 		itemType, err := optionalRawString(fields, "type")
 		if err != nil {

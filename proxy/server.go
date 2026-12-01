@@ -64,6 +64,7 @@ type Server struct {
 	kiroLaunchStatus       kiroLaunchTracker
 	kiroActivityRoutesOnce sync.Once
 	kiroActivityRoutes     *kiroActivityRoutingStore
+	kiroSessionRouting     *kiroSessionRouting
 }
 
 // NewServer 创建并初始化代理服务器
@@ -120,6 +121,7 @@ func NewServer(cfg *rules.Config, db *store.DB, staticFS fs.FS) (*Server, error)
 		staticFS:           staticFS,
 		conversationModels: make(map[string]conversationModelEntry),
 		responsesFallback:  make(map[string]fallbackResponseState),
+		kiroSessionRouting: newKiroSessionRouting(defaultKiroSessionRoot()),
 	}
 
 	// 注册拦截器（在 interceptor.go 中实现）

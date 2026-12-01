@@ -447,9 +447,11 @@ func (s *Server) parseRequest(req *http.Request, protocol string, preReadBody []
 			return nil, err
 		}
 		pre.Conv = conv
-		pre.SourceModel = conv.ModelID
 		pre.IsClassifier = conv.IsClassifier || router.IsClassifierModel(conv.ModelID)
 		conv.IsClassifier = pre.IsClassifier
+		if !pre.IsClassifier && s.kiroSessionRouting != nil {
+			s.kiroSessionRouting.observeRequest(conv.ConversationID, conv.ModelID)
+		}
 		if !pre.IsClassifier && strings.EqualFold(conv.ModelID, "auto") {
 			values := workflowStageHeaders(req)
 			if len(values) > 1 || (len(values) == 1 && strings.TrimSpace(values[0]) == "") {
@@ -459,8 +461,13 @@ func (s *Server) parseRequest(req *http.Request, protocol string, preReadBody []
 				if err := converter.ApplyWorkflowStageHeader(conv, values[0]); err != nil {
 					return nil, err
 				}
+			} else {
+				s.bindKiroSessionWorkflow(conv)
 			}
+		} else if !pre.IsClassifier && len(workflowStageHeaders(req)) == 0 && strings.HasPrefix(strings.TrimSpace(conv.ConversationID), "sess_") {
+			s.bindKiroSessionWorkflow(conv)
 		}
+		pre.SourceModel = conv.ModelID
 		pre.ConversationID = conv.ConversationID
 		return pre, nil
 	}
@@ -477,6 +484,55 @@ func (s *Server) parseRequest(req *http.Request, protocol string, preReadBody []
 	return pre, nil
 }
 
+// bindKiroSessionWorkflow supplies a private v2 identity for legacy requests
+// only when Kiro's local session and workflow state agree on one active child.
+func (s *Server) bindKiroSessionWorkflow(conv *converter.ParsedConversation) {
+	if s == nil || s.kiroSessionRouting == nil || conv == nil {
+		return
+	}
+	requestedModel := conv.ModelID
+	match, reason := s.kiroSessionRouting.lookup(conv.ConversationID)
+	if s.logger != nil {
+		lookupReason := reason
+		if lookupReason == "" {
+			lookupReason = "matched"
+		}
+		metadata := map[string]interface{}{
+			"conversation_id":    conv.ConversationID,
+			"requested_model":    requestedModel,
+			"request_agent_mode": conv.AgentMode,
+			"lookup_reason":      lookupReason,
+		}
+		if match != (kiroSessionMatch{}) {
+			metadata["workflow_id"] = match.WorkflowID
+			metadata["node_id"] = match.NodeID
+			metadata["node_path"] = match.NodePath
+			metadata["task_type"] = match.TaskType
+			metadata["session_agent_mode"] = match.AgentMode
+			metadata["auto_requested"] = match.AutoRequested
+			metadata["auto_source"] = match.AutoSource
+			metadata["auto_reason"] = match.AutoReason
+		}
+		s.logger.DebugWithMeta("kiro-session", "legacy Kiro session lookup", LogMeta{Metadata: metadata})
+	}
+	if match == (kiroSessionMatch{}) || !match.AutoRequested {
+		return
+	}
+	if !strings.EqualFold(requestedModel, "auto") && match.AutoSource == "child_session" {
+		return
+	}
+	conv.ModelID = "auto"
+	conv.WorkflowMetadataVersion = 2
+	conv.WorkflowStage = ""
+	conv.WorkflowStageSource = match.Source
+	conv.WorkflowStageProvided = true
+	conv.WorkflowID = match.WorkflowID
+	conv.WorkflowNodeID = match.NodeID
+	conv.WorkflowNodePath = match.NodePath
+	conv.WorkflowTaskType = match.TaskType
+	conv.WorkflowExecutionID = match.ExecutionID
+}
+
 func readAndRestoreMITMRequestBody(req *http.Request) ([]byte, error) {
 	return readAndRestoreMITMRequestBodyWithLimit(req, mitmRequestBodyLimit)
 }
@@ -485,7 +541,7 @@ func readAndRestoreMITMRequestBodyWithLimit(req *http.Request, limit int64) ([]b
 	if req == nil || req.Body == nil {
 		return nil, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, limit+1))
+	body, err := readRequestBody(req.Body, req.ContentLength, limit)
 	_ = req.Body.Close()
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	if err != nil {

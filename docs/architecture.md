@@ -57,7 +57,7 @@ main.go / main_desktop.go
 
 ## 构建与发布
 
-GitHub Actions 工作流定义了 Windows x64、macOS arm64 和 macOS Intel 构建矩阵，安装锁文件依赖、构建前端、运行回归、原生编译桌面程序，并生成带 SHA256 的分发包。工作流上传 workflow artifacts，不自动发布 Release；正式发布需核验目标平台的原生构建、无窗口启动及 API/前端资源后，再上传同一提交的资产。
+GitHub Actions 工作流定义了 Windows x64、macOS arm64 和 macOS Intel 构建矩阵，安装锁文件依赖、构建前端、运行回归、原生编译桌面程序，并生成带 SHA256 的分发包。维护者在 Actions 页面输入三段数字版本后手动触发，流程会汇总已验证的 workflow artifacts，检查校验文件并创建对应的 GitHub Release。详细操作见 [GitHub Release 构建流程](release-workflow.md)。
 
 当前 v2.0.2 已发布 Windows x64 包，由本机原生编译并验证；macOS 包待补齐。实际可下载平台以 [Release](https://github.com/tuifeisec/Kiro-Proxy/releases/latest) 为准。首次使用见 [Windows 使用指南](windows-guide.md)，配置和开发细节见[技术参考](reference.md)。
 

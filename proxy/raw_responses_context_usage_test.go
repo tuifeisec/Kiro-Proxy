@@ -17,6 +17,60 @@ import (
 	"kiro-proxy/converter"
 )
 
+func TestKiroRawResponsesContextUsageDecodeGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{name: "plain delta", payload: `{"type":"response.output_text.delta","delta":"ok"}`, want: false},
+		{name: "escaped delta falls back", payload: `{"type":"response.output_text.delta","delta":"ok\\n"}`, want: true},
+		{name: "completed terminal", payload: `{"type":"response.completed","response":{}}`, want: true},
+		{name: "escaped terminal falls back", payload: `{"type":"response\u002ecompleted","response":{}}`, want: true},
+		{name: "incomplete terminal with whitespace", payload: `{"type": "response.incomplete","response":{}}`, want: true},
+		{name: "failed terminal", payload: `{"type":"response.failed","response":{}}`, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := kiroContextUsageNeedsJSON([]byte(tc.payload)); got != tc.want {
+				t.Fatalf("kiroContextUsageNeedsJSON() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestKiroRawResponsesContextUsageEscapedDeltaPreservesWire(t *testing.T) {
+	const wire = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\\\\n\"}\n\n"
+	var observed []byte
+	body := newKiroRawContextUsage(&http.Response{
+		Body:   io.NopCloser(strings.NewReader(wire)),
+		Header: make(http.Header),
+	}, 300000, "text/event-stream", func(raw []byte) {
+		observed = append(observed, raw...)
+	})
+	got, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != wire || string(observed) != wire {
+		t.Fatalf("escaped delta changed: got=%q observed=%q want=%q", got, observed, wire)
+	}
+}
+
+func TestKiroRawResponsesContextUsageEscapedTerminalStillAugments(t *testing.T) {
+	const wire = "data: {\"type\":\"response\\u002ecompleted\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":285000,\"output_tokens\":0}}}\n\n"
+	body := newKiroRawContextUsage(&http.Response{
+		Body:   io.NopCloser(strings.NewReader(wire)),
+		Header: make(http.Header),
+	}, 300000, "text/event-stream", func([]byte) {})
+	got, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), `"kiro:context_usage_percentage":95`) {
+		t.Fatalf("escaped terminal was not augmented: %s", got)
+	}
+}
+
 func TestKiroRawResponsesContextUsage(t *testing.T) {
 	oldMode := GetProxyMode()
 	SetProxyMode(ModeForward)

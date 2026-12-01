@@ -97,6 +97,8 @@ test('selection labels use source and target evidence instead of treating unknow
   }), '已选择默认目标')
   assert.equal(autoRouteSelectionLabel({ selection_source: 'node_override_path' }), '已匹配独立规则')
   assert.equal(autoRouteSelectionLabel({ selection_source: 'node_binding' }), '已匹配职责规则')
+  assert.equal(autoRouteSelectionLabel({ selection_source: 'conversation_task', selected_duty: 'code_review' }), '已按普通对话任务选模')
+  assert.equal(autoRouteSelectionLabel({ selection_source: 'session_state' }), '已匹配会话工作流职责')
   assert.equal(autoRouteSelectionLabel({ selection_source: 'legacy_node_stage' }), '已匹配阶段规则')
   assert.equal(autoRouteSelectionLabel({
     selection_source: 'future_source', model_config_id: 'model-a',

@@ -69,7 +69,7 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 	}
 
 	start := time.Now()
-	body, err := io.ReadAll(io.LimitReader(r.Body, localCompatBodyLimit+1))
+	body, err := readRequestBody(r.Body, r.ContentLength, localCompatBodyLimit)
 	if r.Body != nil {
 		r.Body.Close()
 	}

@@ -273,10 +273,30 @@ func (db *DB) QueryRequestUsagePage(query RequestUsageQuery) (RequestUsagePage, 
 	}
 
 	where, args := requestUsageWhere(query)
-	var total int64
-	if err := db.conn.QueryRow(`SELECT COUNT(*) FROM request_usage`+where, args...).Scan(&total); err != nil {
-		return RequestUsagePage{}, fmt.Errorf("查询请求统计总数失败: %w", err)
+	var summary RequestUsageSummary
+	err := db.conn.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE
+				WHEN input_tokens < cache_read_tokens + cache_write_tokens
+				THEN input_tokens + cache_read_tokens + cache_write_tokens
+				ELSE input_tokens
+			END), 0), COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+			COALESCE(SUM(credits), 0), COALESCE(SUM(input_cost), 0) + COALESCE(SUM(output_cost), 0) +
+				COALESCE(SUM(cache_read_cost), 0) + COALESCE(SUM(cache_write_cost), 0),
+			CAST(COALESCE(AVG(duration_ms), 0) AS INTEGER),
+			CAST(COALESCE(AVG(CASE WHEN first_byte_ms > 0 THEN first_byte_ms END), 0) AS INTEGER),
+			CAST(COALESCE(AVG(CASE WHEN content_measured != 0 AND content_measurement_complete != 0 THEN first_content_ms END), 0) AS INTEGER),
+			COALESCE(SUM(CASE WHEN content_measured != 0 AND content_measurement_complete != 0 THEN 1 ELSE 0 END), 0)
+		FROM request_usage`+where, args...).Scan(&summary.Requests, &summary.Errors,
+		&summary.InputTokens, &summary.OutputTokens, &summary.CacheReadTokens,
+		&summary.CacheWriteTokens, &summary.Credits, &summary.CostUSD, &summary.AverageDuration, &summary.AverageFirstByte,
+		&summary.AverageFirstContent, &summary.ContentSamples)
+	if err != nil {
+		return RequestUsagePage{}, fmt.Errorf("查询请求统计汇总失败: %w", err)
 	}
+
+	total := summary.Requests
 
 	totalPages := 0
 	if total > 0 {
@@ -338,29 +358,6 @@ func (db *DB) QueryRequestUsagePage(query RequestUsageQuery) (RequestUsagePage, 
 	}
 	if err := rows.Close(); err != nil {
 		return RequestUsagePage{}, err
-	}
-
-	var summary RequestUsageSummary
-	err = db.conn.QueryRow(`
-		SELECT COUNT(*), COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE
-				WHEN input_tokens < cache_read_tokens + cache_write_tokens
-				THEN input_tokens + cache_read_tokens + cache_write_tokens
-				ELSE input_tokens
-			END), 0), COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(credits), 0), COALESCE(SUM(input_cost), 0) + COALESCE(SUM(output_cost), 0) +
-				COALESCE(SUM(cache_read_cost), 0) + COALESCE(SUM(cache_write_cost), 0),
-			CAST(COALESCE(AVG(duration_ms), 0) AS INTEGER),
-			CAST(COALESCE(AVG(CASE WHEN first_byte_ms > 0 THEN first_byte_ms END), 0) AS INTEGER),
-			CAST(COALESCE(AVG(CASE WHEN content_measured != 0 AND content_measurement_complete != 0 THEN first_content_ms END), 0) AS INTEGER),
-			COALESCE(SUM(CASE WHEN content_measured != 0 AND content_measurement_complete != 0 THEN 1 ELSE 0 END), 0)
-		FROM request_usage`+where, args...).Scan(&summary.Requests, &summary.Errors,
-		&summary.InputTokens, &summary.OutputTokens, &summary.CacheReadTokens,
-		&summary.CacheWriteTokens, &summary.Credits, &summary.CostUSD, &summary.AverageDuration, &summary.AverageFirstByte,
-		&summary.AverageFirstContent, &summary.ContentSamples)
-	if err != nil {
-		return RequestUsagePage{}, fmt.Errorf("查询请求统计汇总失败: %w", err)
 	}
 
 	return RequestUsagePage{

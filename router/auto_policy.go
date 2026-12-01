@@ -150,10 +150,23 @@ func (r *Router) resolveAuto(conv *converter.ParsedConversation, requireEnabledA
 				}
 			}
 			if lock.Mode == store.AutoRoutingModeDutyFixed {
-				if autoDutyContinuationMatches(conv, lock) {
-					return r.resolveExistingDutyLockLocked(conv, lock, toolKey, now)
+				if lock.LockScope == "conversation_task" && (!isOrdinaryConversation(conv) || r.autoConfigErr != nil || !r.autoConfig.Enabled || r.autoConfig.Mode != store.AutoRoutingModeDutyFixed) {
+					delete(r.autoLocks, toolKey)
+				} else {
+					if autoDutyContinuationMatches(conv, lock) {
+						return r.resolveExistingDutyLockLocked(conv, lock, toolKey, now)
+					}
+					delete(r.autoLocks, toolKey)
 				}
-				delete(r.autoLocks, toolKey)
+			}
+		}
+	}
+	if executionKey == "" && nativeContinuationKey == "" && toolKey != "" && !hasToolContinuation(conv) &&
+		r.autoConfigErr == nil && r.autoConfig.Enabled && r.autoConfig.Mode == store.AutoRoutingModeDutyFixed && isOrdinaryConversation(conv) {
+		if lock, ok := r.autoLocks[toolKey]; ok && lock.LockScope == "conversation_task" {
+			selection, recognized := dutySelectionForConversationTask(conv, r.autoConfig)
+			if !recognized || selection.Duty == lock.Duty {
+				return r.resolveExistingDutyLockLocked(conv, lock, toolKey, now)
 			}
 		}
 	}
@@ -301,6 +314,8 @@ func (r *Router) resolveDutyAutoLocked(conv *converter.ParsedConversation, selec
 		lockKey, lockScope = nativeKey, "native_continuation"
 	} else if executionKey != "" {
 		lockKey, lockScope = executionKey, "execution"
+	} else if selection.Source == "conversation_task" && !hasToolContinuation(conv) {
+		lockScope = "conversation_task"
 	}
 	applyAutoSelection(route, selection, conv.WorkflowExecutionID, lockScope, selection.Effort)
 	groupID, groupFingerprint := "", ""
@@ -648,13 +663,52 @@ func selectDutyTarget(conv *converter.ParsedConversation, config store.AutoRouti
 		return match
 	}
 	if strings.TrimSpace(conv.WorkflowTaskType) != "" {
-		return dutySelectionForTaskType(conv.WorkflowTaskType, conv.WorkflowNodeID, config)
+		selection := dutySelectionForTaskType(conv.WorkflowTaskType, conv.WorkflowNodeID, config)
+		if selection.Source == "task_type" && conv.WorkflowStageSource == "session_state" {
+			selection.Source = "session_state"
+			selection.Reason = "session_state:" + selection.Duty
+		}
+		return selection
+	}
+	if selection, ok := dutySelectionForConversationTask(conv, config); ok {
+		return selection
 	}
 	if identity == "" {
 		selection.UnknownReason = "stable_identity_unavailable"
 		selection.Reason = "default:stable_identity_unavailable"
 	}
 	return selection
+}
+
+func dutySelectionForConversationTask(conv *converter.ParsedConversation, config store.AutoRoutingConfig) (autoSelection, bool) {
+	if !isOrdinaryConversation(conv) || hasToolContinuation(conv) {
+		return autoSelection{}, false
+	}
+	duty := conversationTaskDuty(conv.CurrentContent)
+	if duty == "" {
+		return autoSelection{}, false
+	}
+	selection := dutySelectionForName(duty, "conversation_task", config)
+	if selection.Source != "conversation_task" {
+		return autoSelection{}, false
+	}
+	return selection, true
+}
+
+func isOrdinaryConversation(conv *converter.ParsedConversation) bool {
+	if conv == nil || conv.ExcludeConversationTask || conv.WorkflowMetadataVersion != 0 || conv.WorkflowStageProvided ||
+		strings.TrimSpace(conv.WorkflowID) != "" || strings.TrimSpace(conv.WorkflowNodeID) != "" ||
+		strings.TrimSpace(conv.WorkflowDefinitionID) != "" || strings.TrimSpace(conv.WorkflowDefinitionRevision) != "" ||
+		strings.TrimSpace(conv.WorkflowNodePath) != "" || strings.TrimSpace(conv.WorkflowTaskType) != "" ||
+		strings.TrimSpace(conv.WorkflowExecutionID) != "" {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(conv.AgentMode))
+	if mode != "" && mode != "vibe" && mode != "default-v2" {
+		return false
+	}
+	taskType := strings.ToLower(strings.TrimSpace(conv.AgentTaskType))
+	return taskType == "" || taskType == "vibe"
 }
 
 // dutySelectionForNodePath is the activity-source secondary match: when the

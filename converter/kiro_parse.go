@@ -12,6 +12,15 @@ import (
 	json "github.com/goccy/go-json"
 )
 
+func excludeTaskRoot(raw json.RawMessage, conversationID string) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	root, err := decodeRawString(raw)
+	root = strings.TrimSpace(root)
+	return err != nil || (root != "" && root != strings.TrimSpace(conversationID))
+}
+
 // ParseKiroRequest 将原始请求体一次性解析为结构化会话。
 // 后续所有转换（→OpenAI / →Anthropic）都基于返回的 ParsedConversation，
 // 不再重复 json.Unmarshal。
@@ -23,19 +32,21 @@ func ParseKiroRequest(body []byte) (*ParsedConversation, error) {
 
 	cs := req.ConversationState
 	cur := cs.CurrentMessage.UserInputMessage
+	conversationID := strings.TrimSpace(cs.ConversationID)
 
 	conv := &ParsedConversation{
-		ModelID:              cur.ModelID,
-		ConversationID:       cs.ConversationID,
-		ProfileArn:           strings.TrimSpace(req.ProfileArn),
-		ChatTriggerType:      strings.TrimSpace(cs.ChatTriggerType),
-		AgentTaskType:        strings.TrimSpace(cs.AgentTaskType),
-		AgentMode:            strings.TrimSpace(req.AgentMode),
-		AgentContinuationID:  strings.TrimSpace(cs.AgentContinuationID),
-		Origin:               strings.TrimSpace(cur.Origin),
-		PromptAffinityKey:    cs.ConversationID,
-		ContinuationStateKey: buildContinuationStateKey(cs.ConversationID, req.AgentMode, cs.AgentContinuationID),
-		IsClassifier:         looksLikeClassifierPrompt(cur.Content),
+		ModelID:                 cur.ModelID,
+		ConversationID:          cs.ConversationID,
+		ExcludeConversationTask: excludeTaskRoot(cs.RootConversationID, conversationID),
+		ProfileArn:              strings.TrimSpace(req.ProfileArn),
+		ChatTriggerType:         strings.TrimSpace(cs.ChatTriggerType),
+		AgentTaskType:           strings.TrimSpace(cs.AgentTaskType),
+		AgentMode:               strings.TrimSpace(req.AgentMode),
+		AgentContinuationID:     strings.TrimSpace(cs.AgentContinuationID),
+		Origin:                  strings.TrimSpace(cur.Origin),
+		PromptAffinityKey:       cs.ConversationID,
+		ContinuationStateKey:    buildContinuationStateKey(cs.ConversationID, req.AgentMode, cs.AgentContinuationID),
+		IsClassifier:            looksLikeClassifierPrompt(cur.Content),
 	}
 	if conv.ModelID == "" {
 		conv.ModelID = "claude-sonnet-4-5"

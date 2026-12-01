@@ -122,3 +122,38 @@ func TestRequestUsagePersistsContentAndAttemptMetrics(t *testing.T) {
 		t.Fatalf("summary=%+v", page.Summary)
 	}
 }
+
+func TestRequestUsagePageFilteringAndBoundaries(t *testing.T) {
+	db, err := Open(t.TempDir() + "/usage-page.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for _, item := range []RequestUsage{
+		{Provider: "openai", ModelID: "older", CreatedAt: "2026-12-01T00:00:00Z", Success: true, InputTokens: 5, CacheReadTokens: 10, CacheWriteTokens: 2, InputCost: 1},
+		{Provider: "openai", ModelID: "newer", CreatedAt: "2026-12-02T00:00:00Z", Success: true, InputTokens: 20, CacheReadTokens: 3, CacheWriteTokens: 1, OutputCost: 2},
+		{Provider: "other", ModelID: "excluded", Success: true},
+	} {
+		if err := db.InsertRequestUsage(&item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := db.QueryRequestUsagePage(RequestUsageQuery{Provider: "OPENAI", Status: "success", Page: 99, PageSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Page != 2 || page.PageSize != 1 || page.Total != 2 || page.TotalPages != 2 || len(page.Items) != 1 || page.Items[0].ModelID != "older" {
+		t.Fatalf("unexpected filtered page: %+v", page)
+	}
+	if page.Summary.Requests != 2 || page.Summary.InputTokens != 37 || page.Summary.CacheReadTokens != 13 || page.Summary.CacheWriteTokens != 3 || page.Summary.CostUSD != 3 {
+		t.Fatalf("unexpected filtered summary: %+v", page.Summary)
+	}
+	empty, err := db.QueryRequestUsagePage(RequestUsageQuery{Provider: "missing", Page: 99, PageSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Page != 1 || empty.Total != 0 || empty.TotalPages != 0 || empty.Items == nil || len(empty.Items) != 0 || empty.Summary.Requests != 0 {
+		t.Fatalf("unexpected empty page: %+v", empty)
+	}
+}

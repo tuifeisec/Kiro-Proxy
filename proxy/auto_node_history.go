@@ -12,6 +12,7 @@ import (
 	"io"
 	"kiro-proxy/router"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -331,9 +332,21 @@ func historyJSONError(err error) string {
 	return err.Error()
 }
 
+// 旧日志的 interceptor 类别混有模型响应和请求正文，未知标签仍按历史 payload 格式读取。
+func historyMayContainActivity(message string) bool {
+	if target, ok := strings.CutPrefix(message, "[kiro-passthrough] 请求体: "); ok {
+		method, address, _ := strings.Cut(target, " ")
+		host, path, _ := strings.Cut(address, "/")
+		return isKiroActivityRequest(&http.Request{Method: method, URL: &url.URL{Host: host, Path: "/" + path}})
+	}
+	return !strings.HasPrefix(message, "解析完成: model=") &&
+		!strings.HasPrefix(message, "[kiro-models] ") && !strings.HasPrefix(message, "[kiro-usage-limits] ")
+}
+
 func (c *autoHistoryCollector) parseLine(ctx context.Context, line []byte, source autoHistorySource, file *autoHistoryFile) {
 	var entry struct {
 		Category string          `json:"category"`
+		Message  json.RawMessage `json:"message"`
 		FullTime string          `json:"full_time"`
 		Metadata json.RawMessage `json:"metadata"`
 		Detail   json.RawMessage `json:"detail"`
@@ -369,6 +382,10 @@ func (c *autoHistoryCollector) parseLine(ctx context.Context, line []byte, sourc
 		c.recordRoute(observation, source)
 	case "interceptor":
 		if len(entry.Detail) == 0 || bytes.Equal(entry.Detail, []byte("null")) {
+			return
+		}
+		var message string
+		if json.Unmarshal(entry.Message, &message) == nil && !historyMayContainActivity(message) {
 			return
 		}
 		var detail string

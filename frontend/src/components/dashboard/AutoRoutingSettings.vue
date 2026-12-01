@@ -1241,7 +1241,7 @@ onBeforeUnmount(() => closeDescriptionDialog(false))
               </section>
               <details v-if="requestDiagnostics.length" class="mt-2 rounded-md border border-line-2 bg-surface-2 p-2.5 text-[10px] text-ink-3">
                 <summary class="cursor-pointer font-medium text-ink-2">未提供节点元数据的 Auto 请求（{{ requestDiagnostics.length }} 种选模结果与模式组合）</summary>
-                <p class="mt-1">这些记录有 Auto 选模结果或请求上下文，但没有节点身份，因此单独作为请求诊断展示，不生成节点卡或节点规则。默认目标表示目标已选；unknown_reason 说明为什么没有采用节点或职责规则，不代表模型结果未知。普通 Vibe 请求可能没有 workflow 元数据，不能据此推断 18 项职责。</p>
+                <p class="mt-1">这些记录有 Auto 选模结果或请求上下文，但没有节点身份，因此单独作为请求诊断展示，不生成节点卡或节点规则。默认目标表示目标已选；unknown_reason 说明为什么没有采用节点或职责规则，不代表模型结果未知。普通对话中识别出明确任务时使用对应职责目标，未识别的首次请求使用默认目标，后续请求可沿用已选目标。</p>
                 <div class="mt-2 space-y-2">
                   <details v-for="diagnostic in requestDiagnostics" :key="diagnostic.key" class="rounded border border-line-2 bg-surface p-2">
                     <summary class="cursor-pointer text-ink-2">{{ diagnostic.latestRoute?.agent_mode || '模式未提供' }} · {{ autoRouteSelectionLabel(diagnostic.latestRoute) }} · 进程 {{ diagnostic.processCount }} 次 · 历史 {{ diagnostic.historyCount }} 条记录 · 涉及 {{ diagnostic.conversationCount }} 个会话</summary>

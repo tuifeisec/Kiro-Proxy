@@ -73,7 +73,7 @@ func ParseKiroRawResponsesManualRouting(body []byte) (*ParsedConversation, error
 		return nil, errors.New("raw Responses reasoning effort is unsupported")
 	}
 
-	hasImages, err := rawResponsesHasImages(input)
+	hasImages, err := rawResponsesHasImages(input, nil)
 	if err != nil {
 		return nil, err
 	}

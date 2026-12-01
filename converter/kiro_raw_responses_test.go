@@ -56,6 +56,93 @@ func TestParseKiroRawResponsesRoutingWithoutBridgeMetadata(t *testing.T) {
 	}
 }
 
+func TestParseKiroRawResponsesRoutingExtractsOnlyCurrentUserText(t *testing.T) {
+	metadata := `{"kiro:conversation_id":"conv-task","kiro:agent_mode":"vibe"}`
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "plain user message", input: `[{"type":"message","role":"user","content":"implement this feature"}]`, want: "implement this feature"},
+		{name: "input text block", input: `[{"type":"message","role":"user","content":[{"type":"input_text","text":"review this diff"},{"type":"input_image","image_url":"https://example.invalid/a.png"},{"type":"input_text","text":"attached document"}]}]`, want: "review this diff"},
+		{name: "non-text first block", input: `[{"role":"user","content":[{"type":"input_file","file_id":"a"},{"type":"input_text","text":"implement this feature"}]}]`, want: ""},
+		{name: "system message", input: `[{"role":"user","content":"review this diff"},{"role":"system","content":"implement this feature"}]`},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			body := rawResponsesRoutingBodyWithMetadata("auto", test.input, metadata, "")
+			before := append([]byte(nil), body...)
+			conv, err := ParseKiroRawResponsesRouting(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if conv.CurrentContent != test.want {
+				t.Fatalf("current content=%q, want %q", conv.CurrentContent, test.want)
+			}
+			if !bytes.Equal(body, before) {
+				t.Fatal("routing parser modified the raw request body")
+			}
+		})
+	}
+}
+
+func TestParseKiroRawResponsesRoutingDoesNotClassifyToolTail(t *testing.T) {
+	input := `[{"type":"message","role":"user","content":"implement this feature"},{"type":"function_call_output","call_id":"call-1","output":"done"}]`
+	conv, err := ParseKiroRawResponsesRouting(rawResponsesRoutingBodyWithMetadata("auto", input, `{"kiro:conversation_id":"conv-tool","kiro:agent_mode":"vibe"}`, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.CurrentContent != "" || conv.CurrentToolContinuation != nil {
+		t.Fatalf("tool tail was not isolated from prior user text: content=%q continuation=%v", conv.CurrentContent, conv.CurrentToolContinuation)
+	}
+}
+
+func TestParseOrdinaryVsChildConversation(t *testing.T) {
+	for _, test := range []struct {
+		root, task string
+		child      bool
+	}{
+		{"", "", false}, {"conv", "vibe", false}, {"parent", "spectask", true},
+	} {
+		metadata, _ := json.Marshal(map[string]string{"kiro:conversation_id": "conv", "kiro:agent_mode": "vibe", "kiro:root_conversation_id": test.root, "kiro:agent_task_type": test.task})
+		raw, err := ParseKiroRawResponsesRouting(rawResponsesRoutingBodyWithMetadata("auto", "[]", string(metadata), ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootRaw, _ := json.Marshal(test.root)
+		body, _ := json.Marshal(KiroRequest{ConversationState: KiroConversationState{ConversationID: "conv", RootConversationID: rootRaw, AgentTaskType: test.task}})
+		legacy, err := ParseKiroRequest(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, conv := range []*ParsedConversation{raw, legacy} {
+			if conv.ExcludeConversationTask != test.child || conv.AgentTaskType != test.task {
+				t.Fatalf("root %q task %q: excluded=%t, type=%q", test.root, test.task, conv.ExcludeConversationTask, conv.AgentTaskType)
+			}
+		}
+	}
+}
+
+func TestMalformedOptionalRoutingHintsStayParseable(t *testing.T) {
+	for _, hint := range []string{
+		`"kiro:root_conversation_id":42`,
+		`"kiro:root_conversation_id":null`,
+		`"kiro:agent_task_type":{"future":true}`,
+		`"kiro:agent_task_type":null`,
+	} {
+		metadata := `{"kiro:conversation_id":"conv","kiro:agent_mode":"vibe",` + hint + `}`
+		conv, err := ParseKiroRawResponsesRouting(rawResponsesRoutingBodyWithMetadata("auto", `[{"role":"user","content":"review this diff"}]`, metadata, ""))
+		if err != nil || !conv.ExcludeConversationTask {
+			t.Fatalf("hint %s: conv=%+v err=%v", hint, conv, err)
+		}
+	}
+	legacy := []byte(`{"conversationState":{"conversationId":"conv","rootConversationId":42,"currentMessage":{"userInputMessage":{"modelId":"manual","content":"hello"}}}}`)
+	conv, err := ParseKiroRequest(legacy)
+	if err != nil || conv.ModelID != "manual" || !conv.ExcludeConversationTask {
+		t.Fatalf("legacy manual route lost: conv=%+v err=%v", conv, err)
+	}
+}
+
 func TestParseKiroRawResponsesRoutingUsesNativeContinuationProvenance(t *testing.T) {
 	tests := []struct {
 		name           string

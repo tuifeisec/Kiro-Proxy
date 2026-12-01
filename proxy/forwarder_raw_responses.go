@@ -169,17 +169,24 @@ func rawResponsesCandidateURL(model *store.Model) (string, error) {
 }
 
 func prepareRawResponsesUpstreamBody(body []byte, pre *Preflight, model *store.Model) ([]byte, error) {
-	prepared, err := prepareRawResponsesBody(body, pre, model)
+	root, err := prepareRawResponsesRoot(body, pre, model)
 	if err != nil {
 		return nil, err
+	}
+	prepared, err := json.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("encode raw Responses body: %w", err)
 	}
 	_, chat, err := rawResponsesUpstreamURL(model)
 	if err != nil {
 		return nil, err
 	}
+	if !chat && strings.EqualFold(strings.TrimSpace(model.Provider), "openai") && !rawResponsesCompatibilityCandidate(root) {
+		return prepared, nil
+	}
 	// Preserve the prepared body's encoding validation and canonical raw values
 	// before sharing its root with normalization and the optional Chat mapping.
-	var root map[string]json.RawMessage
+	root = nil
 	if err := json.Unmarshal(prepared, &root); err != nil {
 		return nil, fmt.Errorf("parse prepared raw Responses JSON: %w", err)
 	}
@@ -205,6 +212,14 @@ func prepareRawResponsesUpstreamBody(body []byte, pre *Preflight, model *store.M
 		return nil, fmt.Errorf("encode normalized raw Responses body: %w", err)
 	}
 	return encoded, nil
+}
+
+func rawResponsesCompatibilityCandidate(root map[string]json.RawMessage) bool {
+	tools, input := root["tools"], root["input"]
+	// shortcut: Unicode escapes in these fields use the full parse, until a
+	// field-level canonical scan can prove they have no rewrite candidates.
+	return bytes.Contains(tools, []byte(`\u`)) || bytes.Contains(tools, []byte(`"run_workflow"`)) ||
+		bytes.Contains(input, []byte(`\u`)) || bytes.Contains(input, reasoningItemMarker)
 }
 
 // The clock is an instance dependency fixed before forwarding starts. Both raw

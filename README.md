@@ -79,6 +79,10 @@ Windows 包尚未进行 Authenticode 签名，系统可能显示安全提示。�
 
 例如，主控协调选择推理模型与 high，其余已配置职责使用另一模型与 medium。同一原生 continuation 保持模型选择稳定。节点观察是异步的，缺少可靠证据时使用已配置 default，不能保证每个节点首轮都精准按职责选模。
 
+普通 Vibe 对话选 Auto 后，“请审查这段 diff”和“帮我实现这个功能”会分别使用已配置的审查和实施模型。任务识别在本机进行。首轮意图不明确时使用默认目标，同一原生 continuation 的工具续轮继续使用已选模型。
+
+对于 legacy `GenerateAssistantResponse`，代理还可以从本机 `.kiro/sessions` 读取正在执行的子会话状态。请求与工作流节点唯一匹配且存在 Auto 选择记录时，使用对应的节点职责模型。[Legacy Kiro session Auto 路由契约](docs/2026-11-17-legacy-session-auto-routing.md)
+
 ![v2.0.2 Auto 设置：固定默认目标、职责模型与思考等级](docs/images/v2.0.2/auto-routing.png)
 
 *图 3 · Auto 职责配置。主控协调与日常职责使用不同示例模型和思考等级；这是一份演示策略。*

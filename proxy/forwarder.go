@@ -1123,9 +1123,12 @@ func (f *Forwarder) forwardCandidate(ctx context.Context, pre *Preflight, model 
 		if err != nil {
 			return nil, nil, err
 		}
-		body, conversionDuration, err := f.prepareRawResponsesUpstreamBodyMeasured(pre.Body, pre, model)
+		var body []byte
+		var conversionDuration time.Duration
 		if strings.EqualFold(strings.TrimSpace(model.Provider), "anthropic") {
 			body, conversionDuration, err = f.prepareRawResponsesAnthropicBodyMeasured(pre.Body, pre, model)
+		} else {
+			body, conversionDuration, err = f.prepareRawResponsesUpstreamBodyMeasured(pre.Body, pre, model)
 		}
 		pre.usage.addConversionDuration(conversionDuration)
 		if err != nil {

@@ -325,6 +325,8 @@ export function autoRouteSelectionLabel(record) {
   }
   if (['node_override', 'node_override_path'].includes(source)) return '已匹配独立规则'
   if (['node_binding', 'node_binding_path', 'task_type'].includes(source)) return '已匹配职责规则'
+  if (source === 'conversation_task') return '已按普通对话任务选模'
+  if (source === 'session_state') return '已匹配会话工作流职责'
   if (['legacy_stage', 'legacy_node_stage', 'legacy_orchestration'].includes(source)) return '已匹配阶段规则'
   if (source) return '选模来源未识别'
   if (hasSelectedTarget(record)) return '已提供目标，来源未提供'

@@ -25,6 +25,7 @@ type KiroReasoningRequestField struct {
 type KiroConversationState struct {
 	ChatTriggerType     string           `json:"chatTriggerType"`
 	ConversationID      string           `json:"conversationId"`
+	RootConversationID  json.RawMessage  `json:"rootConversationId,omitempty"`
 	AgentContinuationID string           `json:"agentContinuationId,omitempty"`
 	AgentTaskType       string           `json:"agentTaskType,omitempty"`
 	CurrentMessage      KiroCurrentMsg   `json:"currentMessage"`
@@ -126,6 +127,7 @@ type ParsedConversation struct {
 	AgentMode                   string
 	AgentContinuationID         string
 	AgentContinuationProvenance string
+	ExcludeConversationTask     bool
 	WorkflowStage               string
 	WorkflowStageSource         string
 	WorkflowStageProvided       bool

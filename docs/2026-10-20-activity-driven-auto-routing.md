@@ -8,6 +8,14 @@
 
 目标是无需修改 Kiro 即可本地接管 raw Auto，保持同一原生 continuation 的模型稳定，提供可配置精确路径规则。activity 只能提供已到达的节点观察，不能证明当前请求首轮身份。首轮没有可靠观察时使用已配置 default 并记录原因；这不等于每节点首轮精准选模。固定等待 3 秒无法解决退避和跨流关联，不采用此类等待。
 
+2026-11-17 起，legacy `GenerateAssistantResponse` 增加了一个独立的只读补偿：代理可按请求 `conversationId` 精确匹配本机 `.kiro/sessions` 中唯一执行中的 workflow child，并在 `session.json` 与 `workflow-state.json` 同时证明节点仍运行且职责在固定白名单内时绑定内部 v2 身份。普通 Vibe 根会话、缺失或冲突状态仍按原规则使用 default；完整边界见 [Legacy Kiro session Auto 路由契约](2026-11-17-legacy-session-auto-routing.md)。
+
+## 普通对话的任务选模（2026-12-02）
+
+对于启用 `duty_fixed` 的普通 Kiro Auto 对话（`vibe`、`default-v2` 或未提供模式），无工作流身份或明确 Agent 子任务时，本地按当前用户指令中的明确动作选择已配置的职责和推理等级。该规则优先于下文所述的无观察默认回退。可识别的请求包括代码审查、技术设计、制定实施计划、实现或修复、排查原因、运行测试。含糊、多意图或普通闲聊的首次请求使用固定默认目标。分类无需额外上游请求。路由记录使用 `selection_source=conversation_task` 和 `selected_duty`，保留真实的空工作流字段。
+
+已有原生 continuation 或 execution 的选择保持优先。缺少原生锁时，同一会话分支已识别的任务在工具回传或未识别的追问中沿用原目标；新的明确指令可以重新选模。新的原生 continuation 独立初选。识别只使用当前用户文字，不从系统指令、历史、工具结果、附件或编辑器上下文提取任务。明确 workflow、手选、旧五阶段及分类器继续按各自协议处理。转发使用原始输入和既有缓存键，真实跨模型缓存取决于上游。
+
 ## 启动与健康状态
 
 - 正常启动不再预检或安装 JS 阶段桥接，显式 KIRO_PROXY_STAGE_BRIDGE=0，保留 CA、代理模式和启动进程验证。
@@ -35,7 +43,7 @@ POST /agents/activity 继续在 forward/capture 两模式本地终结，完整�
 
 ## raw Auto、手动隔离与 continuation
 
-仅接管 Kiro runtime POST /v1/responses 的 model=auto，SDK 保持既有契约；capture 按原观察规则放行模型请求。
+raw 路由仍只接管 Kiro runtime POST /v1/responses 的 model=auto，SDK 保持既有契约；legacy `GenerateAssistantResponse` 只有在上一段所述的精确 session-state 证据成立时才补充职责身份，否则继续本地 default；capture 按原观察规则放行模型请求。
 
 1. 读取原生 kiro:agent_continuation_id，旧 kiro:proxy_continuation_id 仅兼容。存在时须为字符串，两个非空值冲突时明确拒绝。手动 raw 使用相同身份解析。
 2. 无补丁 raw 的权威锁作用域为 conversationId + agentMode + 原生 continuationId；同作用域首请求决定模型后复用快照，晚到 activity 不重选。该路由锁不改变 Responses 缓存键的既有语义。空原生 continuation 不伪装成稳定锁。
@@ -111,7 +119,7 @@ Windows 桌面宿主起初处于隐藏状态；通过同一路径启动入口触
 
 现场只读接口返回 3 个 Auto 路由变体、458 次请求，来自同一个会话；均为 `agent_mode=vibe`，没有 workflow、节点名和节点路径，`selection_source=default`，并已记录实际模型目标。精确匹配该会话的本机消息文件后，1,795 条可解析记录中有 1,732 条声明 Vibe 模式，递归检查没有 workflow 字段，也没有子执行文件。这里缺少的不是解析后丢失的节点名，而是普通会话本身没有工作流节点元数据。
 
-再次核对时，本机 Kiro 已为 1.1.530。其 workflow-step 创建独立会话并携带 workflowId/nodeId/nodePath，activity publisher 保留消息元数据，不给普通 Vibe 会话补造 workflow。该版本的 activity payload、sessionId、seq 和 sess_ 前缀仍符合当前解析契约；本次没有证据支持放宽子流隔离或猜填节点身份。
+再次核对时，本机 Kiro 已为 1.1.530。其 workflow-step 创建独立会话并携带 workflowId/nodeId/nodePath，activity publisher 保留消息元数据，不给普通 Vibe 会话补造 workflow。该版本的 activity payload、sessionId、seq 和 sess_ 前缀仍符合当前解析契约；本次没有证据支持放宽子流隔离或猜填节点身份。只读 session-state 补偿仅消费这些已经落盘的 child 证据，不把普通 Vibe 会话升级成工作流。
 
 误报由前端两个判断造成：把只有会话和选模信息的请求按上下文生成节点卡；把任意 `unknown_reason` 都标为“路由未知”，忽略实际目标已经确定。现已在目录构建时分开节点证据与无节点请求，诊断按模式、实际目标和原因归并并保留全部来源记录；真实部分身份仍保留提示，默认选模结果与未匹配原因分别显示。活动解析也以固定类别区分缺少 workflow 与提供了不完整 workflow，不改变路由规则。
 
@@ -124,4 +132,4 @@ Windows 桌面宿主起初处于隐藏状态；通过同一路径启动入口触
 - 最终构建页面追加回放对象类型的非法 `node_id`，4 个节点卡均保留，仍只有 2 个可配置；异常字段不会进入标题排序，未捕获脚本异常。独立复核对标题函数的 6 项断言及混合排序也通过。
 - 包含新前端的 desktop dev 候选为 `kiro-proxy-dev-node-evidence-20261022.exe`，35,446,065 字节，SHA256 为 `111D28C739B21C96B9D1D618DF14C1C4205FF0ACAF6FFC1D5001F9535098BC14`。现有代理进程未被替换或重启；候选构建不等于运行实例已经更新。
 
-本次修复解决普通请求被当作缺身份节点、默认选模被误称未知的逻辑错误，不改变普通 Vibe 仍按既有规则使用默认目标的事实。客户端未提供节点证据时，仍不能保证按 18/20 项职责精确选模；真实 workflow-step 的实机逐节点命中率未在本次验证。
+本次修复解决普通请求被当作缺身份节点、默认选模被误称未知的逻辑错误。2026-12-02 起，普通对话的明确任务动作可在本地命中已配置职责目标，未识别时仍使用固定默认目标。客户端未提供节点证据时，仍不能保证按 18/20 项职责精确选模；真实 workflow-step 的实机逐节点命中率未在本次验证。

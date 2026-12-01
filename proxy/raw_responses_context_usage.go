@@ -101,11 +101,23 @@ func (b *rawResponsesContextUsageBody) readSSE() ([]byte, error) {
 	if len(payload) == 0 {
 		return wire, err
 	}
+	if !kiroContextUsageNeedsJSON(payload) {
+		return wire, err
+	}
 	updated := withKiroContextUsage(payload, true, b.window)
 	if bytes.Equal(updated, payload) {
 		return wire, err
 	}
 	return replaceSSEData(wire, updated), err
+}
+
+func kiroContextUsageNeedsJSON(payload []byte) bool {
+	if bytes.IndexByte(payload, '\\') >= 0 {
+		return true
+	}
+	return bytes.Contains(payload, []byte("response.completed")) ||
+		bytes.Contains(payload, []byte("response.incomplete")) ||
+		bytes.Contains(payload, []byte("response.failed"))
 }
 
 func (b *rawResponsesContextUsageBody) readSSEData() (wire, payload []byte, err error) {
