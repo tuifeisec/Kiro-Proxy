@@ -57,7 +57,7 @@ test('disabled Auto still rejects nonempty unavailable override models and unsup
     assert.equal(errors.length, 1)
     assert.match(errors[0], /节点覆盖 1/)
   }
-  const errors = validateAutoDutyConfig(configWithOverride('model-enabled', 'xhigh'), [
+  const errors = validateAutoDutyConfig(configWithOverride('model-enabled', 'invalid-effort'), [
     { id: 'model-enabled', enabled: true, provider: 'anthropic' },
   ])
   assert.equal(errors.length, 1)
@@ -90,14 +90,14 @@ test('group UUID stays in v2 targets and expands ordered members plus enabled fa
   assert.deepEqual(autoTargetGroupCandidates('group-gpt', groupModels, groups).map((model) => model.id), [
     'gpt-openai', 'gpt-anthropic', 'gpt-gemini',
   ])
-  assert.deepEqual(autoTargetEffortOptions('group-gpt', groupModels, groups), ['', 'low', 'medium', 'high'])
+  assert.deepEqual(autoTargetEffortOptions('group-gpt', groupModels, groups), ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(autoTargetDefaultEffort('group-gpt', groupModels, groups), 'high')
   assert.equal(reloaded.default_model_id, 'group-gpt')
   assert.equal(reloaded.duty_models.design.model_id, 'group-gpt')
   assert.deepEqual(validateAutoDutyConfig(reloaded, groupModels, groups), [])
 })
 
-test('group effort defaults follow all candidates and provider intersections, including unknown providers', () => {
+test('group effort defaults follow all candidates and provider defaults, including unknown providers', () => {
   const groupModels = [
     { id: 'gpt-openai', enabled: true, provider: 'openai', reasoning_effort: 'high' },
     { id: 'gpt-anthropic', enabled: true, provider: 'anthropic', reasoning_effort: 'high' },
@@ -108,17 +108,21 @@ test('group effort defaults follow all candidates and provider intersections, in
     members: groupModels.map((model, priority) => ({ model_id: model.id, priority })),
   }]
 
-  assert.deepEqual(autoTargetEffortOptions('group-mixed', groupModels, groups), [''])
+  assert.deepEqual(autoTargetEffortOptions('group-mixed', groupModels, groups), ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(autoTargetDefaultEffort('group-mixed', groupModels, groups), 'high')
   const config = emptyAutoDutyConfig()
   config.default_model_id = 'group-mixed'
+  assert.deepEqual(validateAutoDutyConfig(config, groupModels, groups), [])
+
+  groupModels[2].supported_reasoning_efforts = ['low', 'medium']
+  assert.deepEqual(autoTargetEffortOptions('group-mixed', groupModels, groups), ['', 'low', 'medium'])
   const errors = validateAutoDutyConfig(config, groupModels, groups)
   assert.equal(errors.length, 1)
   assert.match(errors[0], /默认固定目标.*思考等级/)
 
   groups[0].reasoning_effort = 'low'
   assert.equal(autoTargetDefaultEffort('group-mixed', groupModels, groups), 'low')
-  assert.match(validateAutoDutyConfig(config, groupModels, groups)[0], /思考等级/)
+  assert.deepEqual(validateAutoDutyConfig(config, groupModels, groups), [])
 
   groups[0].reasoning_effort = ''
   groupModels[1].reasoning_effort = 'medium'
@@ -155,7 +159,7 @@ test('default model target validates its configured reasoning effort', () => {
   const config = emptyAutoDutyConfig()
   config.default_model_id = 'model-enabled'
   const errors = validateAutoDutyConfig(config, [
-    { id: 'model-enabled', enabled: true, provider: 'anthropic', reasoning_effort: 'xhigh' },
+    { id: 'model-enabled', enabled: true, provider: 'anthropic', reasoning_effort: 'invalid-effort' },
   ])
   assert.equal(errors.length, 1)
   assert.match(errors[0], /默认固定目标.*思考等级/)
