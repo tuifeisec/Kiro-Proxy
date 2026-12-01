@@ -269,8 +269,7 @@ async function confirmClearStats() {
   clearStatsError.value = ''
   try {
     await clearStats()
-    await refresh()
-    usageRefreshKey.value++
+    void refresh()
     showClearStatsModal.value = false
     showToast('统计数据已清空')
   } catch (e) {

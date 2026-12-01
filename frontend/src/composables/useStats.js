@@ -1,4 +1,4 @@
-import { ref, onUnmounted } from 'vue'
+import { computed, onUnmounted, readonly, ref, watch } from 'vue'
 import { getStats, getDailyStats, clearStats as clearStatsApi } from '../api/stats.js'
 
 // 模块级单例：所有调用方共享同一份状态与轮询，避免重复请求。
@@ -15,40 +15,46 @@ const stats = ref({
   active_connections: 0,
   uptime_seconds: 0,
 })
-const loading = ref(false)
+const fetching = ref(false)
+const clearing = ref(false)
+const loading = computed(() => fetching.value || clearing.value)
 const error = ref(null)
+const clearVersion = ref(0)
+export const statsClearVersion = readonly(clearVersion)
 
 let timer = null
 let refCount = 0
 let activeIntervalMs = 0
-let fetching = false
 
 async function fetchStats() {
-  if (document.hidden || fetching) return
-  fetching = true
-  loading.value = true
+  if (document.hidden || fetching.value) return
+  const version = clearVersion.value
+  fetching.value = true
   try {
     const data = await getStats()
+    if (version !== clearVersion.value) return
     stats.value = data
     error.value = null
   } catch (e) {
-    error.value = e.message
+    if (version === clearVersion.value) error.value = e.message
   } finally {
-    loading.value = false
-    fetching = false
+    if (version === clearVersion.value) fetching.value = false
   }
 }
 
 async function clearStats() {
-  loading.value = true
+  clearing.value = true
   try {
     stats.value = await clearStatsApi()
     error.value = null
+    fetching.value = false
+    // 清空成功前发出的统计请求可能仍持有旧快照。
+    clearVersion.value++
   } catch (e) {
     error.value = e.message
     throw e
   } finally {
-    loading.value = false
+    clearing.value = false
   }
 }
 
@@ -89,18 +95,26 @@ export function useDailyStats() {
   const error = ref(null)
   const range = ref({ start: '', end: '' })
 
+  watch(statsClearVersion, () => {
+    rows.value = []
+    loading.value = false
+    error.value = null
+  })
+
   async function load(start, end) {
+    const version = clearVersion.value
     loading.value = true
     try {
       const data = await getDailyStats(start, end)
+      if (version !== clearVersion.value) return
       rows.value = data.daily || []
       range.value = { start: data.start, end: data.end }
       error.value = null
     } catch (e) {
       // 轮询中瞬时失败不清空已加载数据，避免界面闪"无数据"；错误由消费方横幅展示
-      error.value = e.message
+      if (version === clearVersion.value) error.value = e.message
     } finally {
-      loading.value = false
+      if (version === clearVersion.value) loading.value = false
     }
   }
 

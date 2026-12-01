@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getDailyStats } from '../../api/stats.js'
+import { statsClearVersion } from '../../composables/useStats.js'
 import IconRefresh from '../icons/IconRefresh.vue'
 import { ALL_STATS_START_DATE, statsDaysAgo } from '../../utils/date.js'
 import { formatTokenRate, formatTokens, formatUsd } from '../../utils/format.js'
@@ -52,6 +53,7 @@ async function refresh() {
     return
   }
   const preset = props.preset
+  const version = statsClearVersion.value
   const start = startDate.value
   const end = endDate.value
   if (start && end && start > end) {
@@ -59,7 +61,8 @@ async function refresh() {
     return
   }
   validationError.value = ''
-  const isCurrent = () => !disposed && preset === props.preset && start === startDate.value && end === endDate.value
+  const isCurrent = () => !disposed && version === statsClearVersion.value
+    && preset === props.preset && start === startDate.value && end === endDate.value
   loading.value = true
   try {
     const data = await getDailyStats(start, end)
@@ -71,10 +74,12 @@ async function refresh() {
   } catch (e) {
     if (isCurrent()) error.value = e.message
   } finally {
-    loading.value = false
-    if (!disposed && refreshPending) {
-      refreshPending = false
-      void refresh()
+    if (!disposed && version === statsClearVersion.value) {
+      loading.value = false
+      if (refreshPending) {
+        refreshPending = false
+        void refresh()
+      }
     }
   }
 }
@@ -89,6 +94,13 @@ watch(() => props.preset, () => {
   void refresh()
 })
 watch(() => props.refreshKey, refresh)
+watch(statsClearVersion, () => {
+  rows.value = []
+  error.value = null
+  loading.value = false
+  refreshPending = false
+  void refresh()
+})
 onBeforeUnmount(() => {
   disposed = true
   if (refreshTimer) clearInterval(refreshTimer)
