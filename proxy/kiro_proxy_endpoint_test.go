@@ -52,6 +52,7 @@ func TestKiroCAInjectionLANUsesBoundLocalAddresses(t *testing.T) {
 		{"http://localhost:18081", true},
 		{"http://127.0.0.1:18081", true},
 		{"http://127.0.0.2:18081", true},
+		{"http://0.0.0.0:18081", false},
 		{"http://192.168.1.20:18081", true},
 		{"http://10.8.0.2:18081", true},
 		{"http://192.168.1.30:18081", false},

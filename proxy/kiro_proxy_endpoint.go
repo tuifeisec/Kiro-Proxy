@@ -52,7 +52,7 @@ func isKiroIPv4Loopback(host string) bool {
 func shouldInjectKiroCA(currentProxy, targetProxy string) bool {
 	current, currentOK := parseKiroProxyEndpoint(currentProxy)
 	target, targetOK := parseKiroProxyEndpoint(targetProxy)
-	return currentOK && targetOK && current.scheme == target.scheme && current.port == target.port &&
+	return currentOK && targetOK && current.host != "0.0.0.0" && current.scheme == target.scheme && current.port == target.port &&
 		(current.host == target.host || (isKiroLocalhostAlias(current.host) && isKiroLocalhostAlias(target.host)))
 }
 

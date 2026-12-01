@@ -50,7 +50,7 @@ function remove(node) {
   node.parent = null
 }
 
-function mountDashboard(t) {
+function mountDashboard(t, proxyAccess = {}) {
   const root = element('root')
   const body = element('body')
   class Document {
@@ -59,11 +59,14 @@ function mountDashboard(t) {
   }
   const timers = new Map()
   const queries = []
+  let servicePoll
+  let service = {}
   globalThis.Document = Document
   globalThis.document = new Document()
   globalThis.window = { matchMedia: () => ({ matches: true }) }
   t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 10, 20, 12) })
   t.mock.method(globalThis, 'setInterval', (callback, delay) => {
+    if (delay === 5000 && !servicePoll) servicePoll = callback
     timers.set(delay, callback)
     return delay
   })
@@ -80,8 +83,9 @@ function mountDashboard(t) {
         }) })
       })
     }
+    if (path === '/api/service/status') return { ok: true, json: async () => service }
     assert.ok(['/api/stats', '/api/proxy-access-mode'].includes(path), path)
-    return { ok: true, json: async () => ({}) }
+    return { ok: true, json: async () => path === '/api/proxy-access-mode' ? proxyAccess : {} }
   })
 
   const renderer = createRenderer({
@@ -137,6 +141,10 @@ function mountDashboard(t) {
     },
     refreshUsage: () => descendants(root).filter(node => node.tag === 'button' && textOf(node) === '刷新').at(-1).props.onClick(),
     poll: () => timers.get(5000)(),
+    rebind(access_mode, host) {
+      service = { access_mode, host }
+      servicePoll()
+    },
   }
 }
 
@@ -175,6 +183,26 @@ test('switching through multiple presets keeps only the last choice queued', asy
   dashboard.queries[1].resolve('latest-today')
   await setImmediate()
   assert.match(dashboard.text(), /latest-today/)
+})
+
+test('the proxy mode badge keeps the current mode while a restart is pending', async (t) => {
+  for (const [mode, active_mode, host, active, pending] of [
+    ['lan', 'local', '127.0.0.1', '本地代理', '局域网代理'],
+    ['local', 'lan', '192.168.1.20', '局域网代理', '本地代理'],
+  ]) {
+    await t.test(`${active_mode} to ${mode}`, async (t) => {
+      const dashboard = mountDashboard(t, { mode, active_mode, host, restart_required: true })
+      await setImmediate()
+      assert.ok(dashboard.text().includes(`${active} · ${host}`), dashboard.text())
+      assert.ok(dashboard.text().includes(`重启后切换为${pending}`), dashboard.text())
+
+      const newHost = mode === 'lan' ? '192.168.1.20' : '127.0.0.1'
+      dashboard.rebind(mode, newHost)
+      await setImmediate()
+      assert.ok(dashboard.text().includes(`${pending} · ${newHost}`), dashboard.text())
+      assert.doesNotMatch(dashboard.text(), /重启后切换为/)
+    })
+  }
 })
 
 test('a successful custom query keeps its dates through a polling error and recovery', async (t) => {

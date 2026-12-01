@@ -3,13 +3,8 @@ import { computed, ref, onMounted, onUnmounted } from 'vue'
 import IconCopy from '../icons/IconCopy.vue'
 import IconCheck from '../icons/IconCheck.vue'
 import { useCopy } from '../../composables/useCopy.js'
-import { getProxyAccessMode, getKiroProxyStatus, configureKiroProxy, restoreKiroProxy, restartKiroProxy, updateProxyMode } from '../../api/settings.js'
+import { getKiroProxyStatus, configureKiroProxy, restoreKiroProxy, restartKiroProxy, updateProxyMode } from '../../api/settings.js'
 
-// 后端代理服务监听端口：仅用于在未取到后端返回的 proxy_url 时，前端拼接展示/复制给 Kiro 的代理地址（数据，非 api 路径）
-const PROXY_PORT = '18081'
-const accessMode = ref({ mode: 'local', host: '127.0.0.1', proxy_url: `http://127.0.0.1:${PROXY_PORT}` })
-const proxyHost = computed(() => accessMode.value.host || '127.0.0.1')
-const proxyURL = computed(() => accessMode.value.proxy_url || `http://${proxyHost.value}:${PROXY_PORT}`)
 const { copied, copy: copyProxyURL } = useCopy()
 const { copied: copiedProxy, copy: copyCurrentProxy } = useCopy()
 
@@ -24,6 +19,7 @@ let pollTimer = null
 let statusRefreshTimer = null
 
 const stageBridge = computed(() => kiroStatus.value?.stage_bridge || null)
+const proxyURL = computed(() => kiroStatus.value?.target_proxy || '')
 const proxyStatusIssue = computed(() => Boolean(kiroStatus.value?.error))
 const actionLabel = computed(() => {
   if (kiroStatus.value?.proxy_mode === 'capture') return '转发并重启 Kiro'
@@ -41,15 +37,6 @@ function assertSuccess(data, fallback) {
     throw new Error(data?.message || data?.error || fallback)
   }
   return data
-}
-
-async function fetchProxyAccessMode() {
-  try {
-    const data = await getProxyAccessMode()
-    if (data) accessMode.value = data
-  } catch {
-    // 地址有稳定的本地默认值；Kiro 状态读取失败则单独呈现。
-  }
 }
 
 async function fetchKiroStatus() {
@@ -139,7 +126,6 @@ function handleVisibilityChange() {
 
 onMounted(() => {
   mounted = true
-  void fetchProxyAccessMode()
   void fetchKiroStatus()
   pollTimer = setInterval(() => {
     if (pageIsVisible() && !statusLoading.value) void fetchKiroStatus()
@@ -200,7 +186,7 @@ onUnmounted(() => {
       <button
         v-if="kiroStatus && !kiroStatus.configured"
         class="col-span-2 h-8 ui-primary-button text-[12px] font-semibold shadow-sm disabled:cursor-not-allowed disabled:opacity-60"
-        :disabled="Boolean(busy)"
+        :disabled="Boolean(busy) || !proxyURL"
         @click="configureKiro"
       >
         {{ busy === 'configure' ? '配置中...' : '一键配置 Kiro 代理' }}
@@ -227,7 +213,7 @@ onUnmounted(() => {
       {{ result.message }}
     </div>
 
-    <div v-if="kiroStatus && !kiroStatus.configured || !kiroStatus" class="mt-2 flex items-center gap-2 rounded-lg border border-line-2 bg-surface-2 px-3 py-1.5 font-mono text-[12px]">
+    <div v-if="proxyURL && !kiroStatus?.configured" class="mt-2 flex items-center gap-2 rounded-lg border border-line-2 bg-surface-2 px-3 py-1.5 font-mono text-[12px]">
       <span class="flex-1 truncate text-success">{{ proxyURL }}</span>
       <button class="text-ink-3 hover:text-ink" aria-label="复制代理地址" @click="copyProxyURL(proxyURL)">
         <IconCheck v-if="copied" class="text-success" />

@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"fmt"
 	"net/http"
 
 	json "github.com/goccy/go-json"
@@ -12,6 +11,7 @@ type serviceStatusResp struct {
 	ProxyRunning      bool   `json:"proxy_running"`
 	UIRunning         bool   `json:"ui_running"`
 	Host              string `json:"host"`
+	BindHost          string `json:"bind_host"`
 	ProxyPort         int    `json:"proxy_port"`
 	UIPort            int    `json:"ui_port"`
 	ProxyURL          string `json:"proxy_url"`
@@ -34,8 +34,9 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	host := s.proxyDisplayHost()
-	accessMode := s.proxyAccessMode()
+	bindHost := s.activeProxyBindHost()
+	host := proxyDisplayHost(bindHost)
+	accessMode := proxyAccessModeForHost(bindHost)
 	proxyPort := s.cfg.Proxy.Port
 	uiPort := s.UIPort()
 	snapshot := s.stats.Snapshot()
@@ -47,10 +48,11 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 		ProxyRunning:      proxyRunning,
 		UIRunning:         uiRunning,
 		Host:              host,
+		BindHost:          bindHost,
 		ProxyPort:         proxyPort,
 		UIPort:            uiPort,
-		ProxyURL:          fmt.Sprintf("http://%s:%d", host, proxyPort),
-		UIURL:             fmt.Sprintf("http://%s:%d", host, uiPort),
+		ProxyURL:          proxyHTTPURL(host, proxyPort),
+		UIURL:             proxyHTTPURL(host, uiPort),
 		AccessMode:        accessMode,
 		LAN:               accessMode == ProxyAccessLAN,
 		Protocol:          "HTTP / HTTPS MITM",

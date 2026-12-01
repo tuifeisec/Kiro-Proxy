@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useStats } from '../composables/useStats.js'
+import { useServiceStatus } from '../composables/useServiceStatus.js'
 import { useSmoothNumber } from '../composables/useSmoothNumber.js'
 import StatsCard from '../components/dashboard/StatsCard.vue'
 import ServiceStatus from '../components/dashboard/ServiceStatus.vue'
@@ -20,6 +21,7 @@ import { formatTokens, formatUsd } from '../utils/format.js'
 import { getProxyAccessMode, updateProxyAccessMode } from '../api/settings.js'
 
 const { stats, loading, error, clearStats, refresh } = useStats()
+const { service } = useServiceStatus()
 const { showToast } = useToast()
 const usageRefreshKey = ref(0)
 const clearStatsBusy = ref(false)
@@ -43,18 +45,33 @@ const rangeSummary = ref({
   cache_write_tokens: 0,
   cost_usd: 0,
 })
-const proxyAccess = ref({ mode: 'local', host: '127.0.0.1' })
+const proxyAccess = ref(null)
 const proxyAccessLoading = ref(false)
 const proxyAccessError = ref('')
 const showProxyAccessConfirm = ref(false)
 const pendingProxyAccessMode = ref('')
 
-const proxyAccessConfirmTitle = computed(() => pendingProxyAccessMode.value === 'lan' ? '切换到局域网代理？' : '切回本地代理？')
+const activeProxyAccessMode = computed(() => service.value.access_mode || proxyAccess.value?.active_mode)
+const activeProxyHost = computed(() => service.value.host || proxyAccess.value?.host)
+const proxyAccessRestartRequired = computed(() => {
+  const savedMode = proxyAccess.value?.mode
+  const activeMode = activeProxyAccessMode.value
+  return Boolean(savedMode && activeMode && savedMode !== activeMode)
+})
+const proxyAccessLabel = mode => mode === 'lan' ? '局域网代理' : '本地代理'
+const proxyAccessConfirmTitle = computed(() => proxyAccessRestartRequired.value
+  ? '撤销待生效的模式切换？'
+  : pendingProxyAccessMode.value === 'lan' ? '切换到局域网代理？' : '切回本地代理？')
 const proxyAccessConfirmMessage = computed(() => {
-  const message = pendingProxyAccessMode.value === 'lan'
-    ? '切换到局域网代理后，同一局域网内的其他设备可能访问你的代理端口。\n请确认当前网络可信，并确保不要暴露敏感流量。'
-    : '切换回本地代理后，仅本机使用 127.0.0.1 访问代理，局域网设备将无法继续使用。'
-  return proxyAccessError.value ? `${message}\n\n切换失败：${proxyAccessError.value}` : message
+  const lan = pendingProxyAccessMode.value === 'lan'
+  const message = proxyAccessRestartRequired.value
+    ? `撤销后继续使用${proxyAccessLabel(activeProxyAccessMode.value)}。`
+    : lan
+      ? '重启 Kiro Proxy 后，同一局域网内的其他设备可能访问你的代理端口。'
+      : '重启 Kiro Proxy 后，仅本机使用 127.0.0.1 访问代理，局域网设备将无法继续使用。'
+  const warning = lan ? '\n请确认当前网络可信，并确保不要暴露敏感流量。' : ''
+  const error = proxyAccessError.value ? `\n\n切换失败：${proxyAccessError.value}` : ''
+  return message + warning + error
 })
 
 async function loadProxyAccess() {
@@ -62,12 +79,12 @@ async function loadProxyAccess() {
     const data = await getProxyAccessMode()
     if (data) proxyAccess.value = data
   } catch {
-    // 诊断类请求，失败时保持默认值 local/127.0.0.1，不影响主流程
+    // 保留最近读取到的模式，首次读取失败时显示未知。
   }
 }
 
 function toggleProxyAccess() {
-  if (proxyAccessLoading.value) return
+  if (proxyAccessLoading.value || !proxyAccess.value?.mode) return
   proxyAccessError.value = ''
   pendingProxyAccessMode.value = proxyAccess.value.mode === 'lan' ? 'local' : 'lan'
   showProxyAccessConfirm.value = true
@@ -83,7 +100,9 @@ async function confirmProxyAccessToggle() {
     proxyAccessError.value = ''
     showProxyAccessConfirm.value = false
     pendingProxyAccessMode.value = ''
-    showToast(data.mode === 'lan' ? '已保存为局域网代理，重启 Kiro Proxy 后生效' : '已保存为本地代理，重启 Kiro Proxy 后生效')
+    showToast(data.restart_required
+      ? `已保存为${proxyAccessLabel(data.mode)}，重启 Kiro Proxy 后生效`
+      : `当前生效模式为${proxyAccessLabel(data.mode)}`)
   } catch (e) {
     proxyAccessError.value = e.message || '切换失败'
     showToast(proxyAccessError.value, { tone: 'error' })
@@ -290,13 +309,15 @@ async function confirmClearStats() {
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-full border bg-surface px-2.5 py-0.5 text-[12px] text-ink-2 shadow-sm transition hover:border-primary-tint-line hover:bg-primary-tint hover:text-primary-fg disabled:cursor-not-allowed disabled:opacity-60"
-            :class="proxyAccess.mode === 'lan' ? 'border-warning-tint-line text-warning hover:border-warning-tint-line-strong hover:bg-warning-tint hover:text-warning' : 'border-line'"
-            :disabled="proxyAccessLoading"
-            :title="proxyAccess.mode === 'lan' ? '点击切回本地代理' : '点击切换为局域网代理'"
+            :class="activeProxyAccessMode === 'lan' ? 'border-warning-tint-line text-warning hover:border-warning-tint-line-strong hover:bg-warning-tint hover:text-warning' : 'border-line'"
+            :disabled="proxyAccessLoading || !proxyAccess?.mode"
+            :title="proxyAccessRestartRequired ? '撤销待生效的模式切换' : proxyAccess?.mode === 'lan' ? '点击切回本地代理' : '点击切换为局域网代理'"
             @click="toggleProxyAccess"
           >
-            <span class="h-1.5 w-1.5 rounded-full" :class="proxyAccess.mode === 'lan' ? 'bg-warning' : 'bg-brand'"></span>
-            {{ proxyAccess.mode === 'lan' ? '局域网代理' : '本地代理' }} · {{ proxyAccess.host || '127.0.0.1' }}
+            <span class="h-1.5 w-1.5 rounded-full" :class="activeProxyAccessMode === 'lan' ? 'bg-warning' : activeProxyAccessMode ? 'bg-brand' : 'bg-ink-4'"></span>
+            <span v-if="activeProxyAccessMode">{{ proxyAccessLabel(activeProxyAccessMode) }} · {{ activeProxyHost }}</span>
+            <span v-else>代理模式未知</span>
+            <span v-if="proxyAccessRestartRequired" class="text-warning">· 重启后切换为{{ proxyAccessLabel(proxyAccess.mode) }}</span>
           </button>
         </div>
 
@@ -479,7 +500,7 @@ async function confirmClearStats() {
     :visible="showProxyAccessConfirm"
     :title="proxyAccessConfirmTitle"
     :message="proxyAccessConfirmMessage"
-    :confirm-text="pendingProxyAccessMode === 'lan' ? '确认切换' : '确认切回'"
+    :confirm-text="proxyAccessRestartRequired ? '确认撤销' : pendingProxyAccessMode === 'lan' ? '确认切换' : '确认切回'"
     cancel-text="取消"
     :tone="pendingProxyAccessMode === 'lan' ? 'danger' : 'primary'"
     :busy="proxyAccessLoading"

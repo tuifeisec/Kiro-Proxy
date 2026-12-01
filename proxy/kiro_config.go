@@ -60,14 +60,17 @@ func (s *Server) handleKiroProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetProxy := fmt.Sprintf("http://%s:%d", s.proxyDisplayHost(), s.cfg.Proxy.Port)
-
 	switch r.Method {
 	case http.MethodGet:
-		status := s.kiroProxyStatus(targetProxy)
+		status := s.kiroProxyStatus()
 		json.NewEncoder(w).Encode(status)
 
 	case http.MethodPost:
+		targetProxy, _ := s.kiroProxyTargets()
+		if targetProxy == "" {
+			json.NewEncoder(w).Encode(kiroProxyResult{OK: false, Message: "代理监听地址不可用"})
+			return
+		}
 		result := configureKiroProxyAt(targetProxy, s.logger, getKiroSettingsPath(), s.prepareKiroStageLaunch, s.launchKiroWithStatus)
 		json.NewEncoder(w).Encode(result)
 
@@ -96,7 +99,18 @@ func (s *Server) handleKiroRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	json.NewEncoder(w).Encode(restartKiroAt(s.logger, fmt.Sprintf("http://%s:%d", s.proxyBindHost(), s.cfg.Proxy.Port), getKiroSettingsPath(), s.prepareKiroStageLaunch, s.launchKiroWithStatus))
+	_, boundTarget := s.kiroProxyTargets()
+	json.NewEncoder(w).Encode(restartKiroAt(s.logger, boundTarget, getKiroSettingsPath(), s.prepareKiroStageLaunch, s.launchKiroWithStatus))
+}
+
+func (s *Server) kiroProxyTargets() (target, boundTarget string) {
+	bindHost := s.activeProxyBindHost()
+	host := bindHost
+	if bindHost == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	port := s.cfg.Proxy.Port
+	return proxyHTTPURL(host, port), proxyHTTPURL(bindHost, port)
 }
 
 func getKiroProxyStatus(targetProxy string) kiroProxyStatus {
@@ -114,7 +128,6 @@ func getKiroProxyStatus(targetProxy string) kiroProxyStatus {
 
 	currentProxy, _ := settings["http.proxy"].(string)
 	status.CurrentProxy = currentProxy
-	status.Configured = currentProxy == targetProxy
 
 	// 读取备份的原始值
 	backupPath := settingsPath + ".proxy-backup"
@@ -142,11 +155,18 @@ func configureKiroProxyAt(targetProxy string, logger *TrafficLogger, settingsPat
 		return kiroProxyResult{OK: false, Message: "启动 Kiro 预检失败: " + err.Error()}
 	}
 
-	// 备份原始代理值
+	// 保留已有备份，切换监听后重新配置时仍能还原原始代理。
 	originalProxy, _ := settings["http.proxy"].(string)
 	backupPath := settingsPath + ".proxy-backup"
-	if err := os.WriteFile(backupPath, []byte(originalProxy), 0644); err != nil {
-		return kiroProxyResult{OK: false, Message: "备份原始代理失败: " + err.Error()}
+	if _, err := os.ReadFile(backupPath); os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(backupPath), 0755); err != nil {
+			return kiroProxyResult{OK: false, Message: "创建 Kiro 设置目录失败: " + err.Error()}
+		}
+		if err := os.WriteFile(backupPath, []byte(originalProxy), 0644); err != nil {
+			return kiroProxyResult{OK: false, Message: "备份原始代理失败: " + err.Error()}
+		}
+	} else if err != nil {
+		return kiroProxyResult{OK: false, Message: "读取原始代理备份失败: " + err.Error()}
 	}
 
 	// 写入新的代理设置

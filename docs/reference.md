@@ -132,6 +132,8 @@ certs/ca.key
 
 安装 CA 只更新操作系统的证书信任，不写入用户级、机器级或登录会话级的 `NODE_EXTRA_CA_CERTS`。管理面板配置或重启使用本程序代理的 Kiro 时，将校验后的 CA 绝对路径传给该 Kiro 进程；代理归属按实际监听地址和端口判断，支持 `localhost` 与 IPv4 回环地址，以及 LAN 模式下仍可访问服务的本机 IPv4 地址。还原原始代理时不额外注入本程序 CA。代理进程自身和其他程序的环境保持不变。证书读取、程序定位、旧进程退出或启动失败时，接口返回实际错误；未确认旧 Kiro 已退出时取消启动，不报告重启成功。
 
+一键配置同一台机器上的 Kiro 时使用 `127.0.0.1` 和当前代理端口。重新配置仍可还原原始代理设置。
+
 Kiro 的一键配置和重启保留代理 CA 注入与进程验证，不再预检、安装或启用 JavaScript 阶段桥接。Auto 使用原生请求 continuation 维持同一轮模型稳定，activity 在本地停发前提供异步节点观察。首轮没有节点证据时使用已配置 default，具体边界见[无补丁 Auto 契约](2026-10-20-activity-driven-auto-routing.md)。
 
 旧版本可能遗留指向已移动或删除文件的用户级 `NODE_EXTRA_CA_CERTS`，导致其他 Node 命令提示 `Ignoring extra certs`。清理前先记录原值，只删除已经核实属于本程序的失效值，不覆盖其他软件设置的证书路径。已运行的终端和 IDE 保留原环境，需要重新启动相应宿主才能使用清理后的环境。
@@ -240,7 +242,9 @@ POST http://127.0.0.1:18082/v1/responses
 POST http://127.0.0.1:18082/v1/messages
 ~~~
 
-本地兼容入口默认只允许回环地址访问；把 proxy_access_mode 设置为 lan 后才允许局域网访问。入口根据请求 API 和模型 Provider 校验路由类型，无需软件激活或访问授权服务器。
+本地兼容入口默认只允许回环地址访问；局域网访问要求当前监听为 LAN 模式且保存的 `proxy_access_mode` 为 `lan`。入口根据请求 API 和模型 Provider 校验路由类型，无需软件激活或访问授权服务器。
+
+`/api/proxy-access-mode` 的 `mode` 和 `lan` 表示已保存的设置。监听器在下次启动时应用保存的模式。`active_mode` 表示当前监听的模式，`restart_required` 表示保存值与生效值不同。该接口和 `/api/service/status` 的 `bind_host` 表示实际绑定的地址，`host` 和 `proxy_url` 提供可连接的地址。LAN 模式绑定 `0.0.0.0`，访问地址优先展示本机非回环 IPv4，无可用地址时展示 `127.0.0.1`。
 
 ## 数据和日志
 

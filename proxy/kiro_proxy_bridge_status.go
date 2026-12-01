@@ -81,7 +81,8 @@ func (s *Server) launchKiroWithStatusUsing(plan kiroLaunchPlan, logger *TrafficL
 	return nil
 }
 
-func (s *Server) kiroProxyStatus(target string) kiroProxyStatus {
+func (s *Server) kiroProxyStatus() kiroProxyStatus {
+	target, boundTarget := s.kiroProxyTargets()
 	status := getKiroProxyStatus(target)
 	mode := GetProxyMode()
 	status.ProxyMode = mode
@@ -93,7 +94,6 @@ func (s *Server) kiroProxyStatus(target string) kiroProxyStatus {
 		return status
 	}
 	// 启动和状态查询使用相同的归属判定，兼容 localhost 和局域网别名。
-	boundTarget := fmt.Sprintf("http://%s:%d", s.proxyBindHost(), s.cfg.Proxy.Port)
 	owned, err := kiroCAInjectionDecision(status.CurrentProxy, boundTarget)
 	if err != nil {
 		markKiroProxyOwnershipUnknown(&status, &bridge, err)
@@ -237,7 +237,7 @@ func (s *Server) proxyModeStatus() map[string]any {
 		response["kiro_restart_reason"] = "Kiro 代理状态未核实。"
 		return response
 	}
-	status := s.kiroProxyStatus(fmt.Sprintf("http://%s:%d", s.proxyDisplayHost(), s.cfg.Proxy.Port))
+	status := s.kiroProxyStatus()
 	response["mode"] = status.ProxyMode
 	response["kiro_restart_required"] = status.StageBridge.RestartRequired
 	response["kiro_restart_reason"] = status.StageBridge.RestartReason

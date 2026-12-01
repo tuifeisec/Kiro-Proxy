@@ -24,13 +24,44 @@ func (s *Server) proxyAccessMode() string {
 }
 
 func (s *Server) proxyDisplayHost() string {
-	if s.proxyAccessMode() != ProxyAccessLAN {
+	return proxyDisplayHost(s.activeProxyBindHost())
+}
+
+func (s *Server) activeProxyBindHost() string {
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
+	if s.mitmServer == nil {
+		return ""
+	}
+	host, _, _ := net.SplitHostPort(s.mitmServer.Addr)
+	return host
+}
+
+func proxyAccessModeForHost(bindHost string) string {
+	switch bindHost {
+	case "0.0.0.0":
+		return ProxyAccessLAN
+	case "127.0.0.1":
+		return ProxyAccessLocal
+	}
+	return ""
+}
+
+func proxyDisplayHost(bindHost string) string {
+	if bindHost == "0.0.0.0" {
+		if ip := firstLANIPv4(); ip != "" {
+			return ip
+		}
 		return "127.0.0.1"
 	}
-	if ip := firstLANIPv4(); ip != "" {
-		return ip
+	return bindHost
+}
+
+func proxyHTTPURL(host string, port int) string {
+	if host == "" {
+		return ""
 	}
-	return "0.0.0.0"
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func (s *Server) proxyBindHost() string {
@@ -80,13 +111,18 @@ func (s *Server) handleProxyAccessMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeProxyAccessMode(w http.ResponseWriter) {
-	host := s.proxyDisplayHost()
+	bindHost := s.activeProxyBindHost()
+	activeMode := proxyAccessModeForHost(bindHost)
+	host := proxyDisplayHost(bindHost)
 	mode := s.proxyAccessMode()
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"mode":      mode,
-		"lan":       mode == ProxyAccessLAN,
-		"host":      host,
-		"proxy_url": "http://" + host + ":" + strconv.Itoa(s.cfg.Proxy.Port),
+	json.NewEncoder(w).Encode(map[string]any{
+		"mode":             mode,
+		"lan":              mode == ProxyAccessLAN,
+		"active_mode":      activeMode,
+		"restart_required": activeMode != "" && activeMode != mode,
+		"bind_host":        bindHost,
+		"host":             host,
+		"proxy_url":        proxyHTTPURL(host, s.cfg.Proxy.Port),
 	})
 }
 
@@ -112,7 +148,7 @@ func firstLANIPv4() string {
 				ip = v.IP
 			}
 			ip = ip.To4()
-			if ip == nil || ip.IsLoopback() {
+			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
 				continue
 			}
 			return ip.String()
