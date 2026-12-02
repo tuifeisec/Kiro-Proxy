@@ -26,7 +26,11 @@ Chat 适配的本轮验收覆盖文本与函数工具链路。既有 `input_file
 
 Chat 响应转换复用现有适配器，并保证各工具的参数事件不交错：首个工具的参数增量实时输出，其他工具先收集参数，结束时逐个连续输出 added、参数和 done。文本仍实时输出，不禁止并行工具调用。此顺序满足当前 Kiro 只将参数增量关联到最近一次 added 的消费行为；请求取消仍关闭上游并释放并发占用。
 
-工具续轮中连续的多个 `function_call` 合并为同一条 Chat assistant 消息的 `tool_calls`，随后保留各工具结果及其 call ID，结果顺序可以与调用顺序不同。流和 JSON 均把 Chat 的 `length`、`content_filter` 分别转换为 Responses `incomplete` 的 `max_output_tokens`、`content_filter`，保留部分内容及实际 usage，工具项也标记为 incomplete；本地 raw 用量及模型组不能记为成功或建立成功亲和性。只有 `[DONE]` 或非法数据加 `[DONE]` 不能生成空的成功响应。
+工具续轮把连续的 `function_call` 附到同轮已有的 Chat assistant 文本消息。没有该消息时才新建 assistant 消息。每个工具结果保留自己的 call ID，结果顺序可以与调用顺序不同。流中的不同 call ID 即使复用或省略 index 也各自独立。带工具名的声明需要共享标识才能与已有调用合并。成功终态仍有工具缺少真实 ID 时发送失败事件。有推理增量后收到 `[DONE]` 可以正常结束。只有 `[DONE]` 或非法数据加 `[DONE]` 不能生成空的成功响应。
+
+流和 JSON 均把 Chat 的 `length`、`content_filter` 分别转换为 Responses `incomplete` 的 `max_output_tokens`、`content_filter`，保留部分内容及实际 usage，工具项也标记为 incomplete。本地 raw 用量及模型组不能记为成功或建立成功亲和性。
+
+配置 Anthropic 上游时，助手历史的文本数组保留为文本块，system 和 developer 文本数组拼入 system，同批连续工具结果放入一条 user 消息，缺失或非对象的工具参数以空对象发送。转换流跳过 SSE 的 `id`、`retry` 及 `x-vendor: value` 等扩展字段，畸形的 SSE 行和事件数据仍返回协议错误。Anthropic 的流式 `max_tokens` 使用 `response.incomplete`，并给出 `max_output_tokens` 原因。
 
 请求仍须携带完整数组 input；非空 `previous_response_id` 和顶层 `conversation` 引用保持不支持，不能删除引用后继续发送。不增加其他厂商的协议转换或服务端会话迁移。
 

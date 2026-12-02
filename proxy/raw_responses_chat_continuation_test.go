@@ -23,6 +23,11 @@ func TestForwardRawResponsesChatContinuationGroupsParallelToolCalls(t *testing.T
 		contents []string
 	}{
 		{
+			name:  "assistant text with tool call",
+			input: `[{"type":"message","role":"assistant","content":"Checking."},{"type":"function_call","call_id":"call-a","name":"lookup_a","arguments":"{}"},{"type":"function_call_output","call_id":"call-a","output":"result-a"}]`,
+			roles: []string{"assistant", "tool"}, ids: [][]string{{"call-a"}, {"call-a"}}, contents: []string{"Checking.", "result-a"},
+		},
+		{
 			name:  "parallel calls with reversed results",
 			input: `[{"type":"function_call","call_id":"call-a","name":"lookup_a","arguments":"{\"key\":\"a\"}"},{"type":"function_call","call_id":"call-b","name":"lookup_b","arguments":"{\"key\":\"b\"}"},{"type":"function_call_output","call_id":"call-b","output":"result-b"},{"type":"function_call_output","call_id":"call-a","output":"result-a"}]`,
 			roles: []string{"assistant", "tool", "tool"}, ids: [][]string{{"call-a", "call-b"}, {"call-b"}, {"call-a"}}, contents: []string{"", "result-b", "result-a"},
@@ -129,8 +134,8 @@ func TestForwardRawResponsesChatContinuationGroupsParallelToolCalls(t *testing.T
 				if strings.Join(gotIDs, ",") != strings.Join(tc.ids[i], ",") {
 					t.Fatalf("message %d tool IDs = %v, want %v; messages=%+v", i, gotIDs, tc.ids[i], chatRequest.Messages)
 				}
-				if message.Role == "tool" && message.Content != tc.contents[i] {
-					t.Fatalf("tool result for %s = %q, want %q", message.ToolCallID, message.Content, tc.contents[i])
+				if message.Content != tc.contents[i] {
+					t.Fatalf("message %d content = %q, want %q", i, message.Content, tc.contents[i])
 				}
 			}
 			if len(chatRequest.Tools) != 3 || chatRequest.Tools[0].Type != "function" || chatRequest.Tools[0].Function.Name != "lookup_a" || chatRequest.Tools[0].Function.Description != "lookup A" || chatRequest.Tools[0].Function.Parameters["type"] != "object" || chatRequest.Tools[1].Function.Name != "lookup_b" || chatRequest.Tools[2].Function.Name != "lookup_c" {

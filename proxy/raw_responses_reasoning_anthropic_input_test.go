@@ -33,10 +33,12 @@ func echoResponsesOutputItems(t *testing.T, sse string) []interface{} {
 }
 
 func TestAnthropicReasoningKeepsEachBlockBeforeItsToolUse(t *testing.T) {
-	sse := anthropicTestStream(t, joinAnthropicTestEvents([]string{anthropicTestMessageStart},
+	sse := anthropicTestStream(t, joinAnthropicTestEvents([]string{
+		`{"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":5,"cache_read_input_tokens":7,"cache_creation_input_tokens":11,"output_tokens":1}}}`,
+	},
 		anthropicTestThinkingBlock("0", "first", "sig-1"), anthropicTestToolBlock("1", "toolu_1"),
 		anthropicTestThinkingBlock("2", "second", "sig-2"), anthropicTestToolBlock("3", "toolu_3"),
-		[]string{anthropicTestStop, anthropicTestMessageStop}))
+		[]string{`{"type":"message_delta","delta":{},"usage":{"output_tokens":4}}`, anthropicTestStop, anthropicTestMessageStop}))
 	events := reasoningTestSSEEvents(t, sse)
 	firstDone := reasoningEventIndex(events, "response.output_item.done", "reasoning", "rs_msg_1_0")
 	secondAdded := reasoningEventIndex(events, "response.output_item.added", "reasoning", "rs_msg_1_2")
@@ -45,6 +47,10 @@ func TestAnthropicReasoningKeepsEachBlockBeforeItsToolUse(t *testing.T) {
 	if firstDone < 0 || secondAdded < firstDone || secondDone < secondAdded || firstCallDone < secondDone {
 		t.Fatalf("block order: firstDone=%d secondAdded=%d secondDone=%d firstCallDone=%d\n%s", firstDone, secondAdded, secondDone, firstCallDone, sse)
 	}
+	_, usage, err := aggregateResponsesSSE(strings.NewReader(sse))
+	if err != nil || usage.InputTokens != 23 || usage.OutputTokens != 9 || usage.CacheReadTokens != 7 || usage.CacheWriteTokens != 11 {
+		t.Fatalf("parallel tool turn usage = %+v, err = %v", usage, err)
+	}
 
 	echoed := echoResponsesOutputItems(t, sse)
 	input := []interface{}{map[string]interface{}{"role": "user", "content": "go"}}
@@ -52,9 +58,15 @@ func TestAnthropicReasoningKeepsEachBlockBeforeItsToolUse(t *testing.T) {
 	input = append(input, map[string]interface{}{"type": "function_call_output", "call_id": "toolu_1", "output": "a"},
 		map[string]interface{}{"type": "function_call_output", "call_id": "toolu_3", "output": "b"})
 	messages := anthropicTestPrepare(t, input)
-	// 每个工具结果沿用既有行为各成一条 user 消息（Anthropic 合并相邻同角色消息）。
-	if len(messages) != 4 || messages[1].Role != "assistant" || len(messages[1].Content) != 4 {
+	if len(messages) != 3 || messages[1].Role != "assistant" || len(messages[1].Content) != 4 ||
+		messages[2].Role != "user" || len(messages[2].Content) != 2 {
 		t.Fatalf("messages = %#v", messages)
+	}
+	for i, want := range []struct{ id, content string }{{"toolu_1", "a"}, {"toolu_3", "b"}} {
+		block := messages[2].Content[i]
+		if block["type"] != "tool_result" || block["tool_use_id"] != want.id || block["content"] != want.content {
+			t.Errorf("tool result %d = %#v, want %+v", i, block, want)
+		}
 	}
 	want := []string{"thinking:sig-1", "tool_use:toolu_1", "thinking:sig-2", "tool_use:toolu_3"}
 	for index, block := range messages[1].Content {

@@ -92,6 +92,8 @@ func TestIsOpenAIChatUpstream(t *testing.T) {
 		{name: "query text is not path", provider: "openai", upstreamURL: "https://api.example/other?next=/chat/completions", want: false},
 		{name: "other provider", provider: "anthropic", upstreamURL: "https://api.example/v1/chat/completions", want: false},
 		{name: "path must end at endpoint", provider: "openai", upstreamURL: "https://api.example/v1/chat/completions/extra", want: false},
+		{name: "trailing slash keeps legacy request shape", provider: "openai", upstreamURL: "https://api.example/v1/chat/completions/", want: false},
+		{name: "encoded slash is not a separator", provider: "openai", upstreamURL: "https://api.example/v1/tenant%2fchat/completions", want: false},
 		{name: "relative URL", provider: "openai", upstreamURL: "/v1/chat/completions", want: false},
 	}
 	for _, tt := range tests {

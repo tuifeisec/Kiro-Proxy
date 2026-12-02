@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"kiro-proxy/codex"
+	"kiro-proxy/converter"
 	"kiro-proxy/router"
 	"kiro-proxy/store"
 	"net"
@@ -256,6 +257,7 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 		if err != nil {
 			lease.release()
 			lastErr = err
+			usageRecord.rememberProbeFailure(candidate, err)
 			if route.Group == nil || r.Context().Err() != nil {
 				break
 			}
@@ -285,6 +287,13 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 			}
 			usageRecord.setFailoverReason(failureClass)
 			s.logger.Warn("dispatcher", fmt.Sprintf("本地兼容候选网络失败: group=%s candidate=%d model=%s error=%v", route.Group.Name, index, statsModelID(candidate), err))
+			if errors.Is(err, errResponsesReplayUnsafe) {
+				if lastResp != nil && lastResp.Body != nil {
+					lastResp.Body.Close()
+				}
+				lastResp = nil
+				break
+			}
 			continue
 		}
 		resp.Body = &leasedUpstreamBody{ReadCloser: resp.Body, lease: lease}
@@ -368,9 +377,11 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有与 %s 兼容的可用分组成员", api)
 		}
-		usageRecord.finish(http.StatusBadGateway, localCompatUsage{}, lastErr.Error())
-		modelKey := statsModelID(route.Model)
-		s.stats.RecordRequestFull(0, 0, 0, 0, modelKey, true)
+		usage, usageModel := usageRecord.usageForFailure(localCompatUsage{}, route.Model)
+		usageRecord.finish(http.StatusBadGateway, usage, lastErr.Error())
+		modelKey := statsModelID(usageModel)
+		credits := store.CalculateCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, usageModel)
+		s.stats.RecordRequestFullWithCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, credits, modelKey, true)
 		s.logger.ErrorWithMeta("local-compat", "转发失败: "+lastErr.Error(), LogMeta{Model: modelKey, LatencyMS: time.Since(start).Milliseconds()})
 		writeLocalCompatError(w, http.StatusBadGateway, "upstream error: "+lastErr.Error())
 		return
@@ -418,16 +429,17 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 		} else {
 			responseBody, convertedUsage, convertErr := readAndConvertChatResponse(resp.Body)
 			usage = convertedUsage
-			if convertErr != nil {
+			if convertErr != nil && !errors.Is(convertErr, errChatResponsesIncomplete) {
 				status = http.StatusBadGateway
 				writeLocalCompatError(w, status, convertErr.Error())
 				writeErr = convertErr
 			} else {
-				fallbackResponseID, fallbackAssistant = fallbackAssistantFromResponses(responseBody)
+				if convertErr == nil {
+					fallbackResponseID, fallbackAssistant = fallbackAssistantFromResponses(responseBody)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
-				_, writeErr = w.Write(responseBody)
-				writeErr = wrapLocalCompatDownstreamWriteError(writeErr)
+				writeErr = writeLocalCompatChatFallbackJSON(w, responseBody, convertErr)
 			}
 		}
 	} else {
@@ -440,7 +452,8 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 		s.saveFallbackResponse(fallbackResponseID, fallbackState, fallbackAssistant)
 	}
 
-	clientCanceled := r.Context().Err() != nil || errors.Is(writeErr, errLocalCompatDownstreamWrite)
+	observedFailure := errors.Is(writeErr, errLocalCompatStreamProtocol)
+	clientCanceled := !observedFailure && (r.Context().Err() != nil || errors.Is(writeErr, errLocalCompatDownstreamWrite))
 	isError := status >= http.StatusBadRequest || writeErr != nil && !clientCanceled
 	errorMessage := ""
 	if writeErr != nil && !clientCanceled {
@@ -464,7 +477,7 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 			clearAvoidanceScopes(s.forwarder.avoidance, scopes, m.ID)
 		default:
 			failureClass := modelFailureTransport
-			if errors.Is(writeErr, errLocalCompatStreamProtocol) {
+			if observedFailure {
 				failureClass = modelFailureUpstream
 				s.forwarder.upstream.neutral(m, now)
 			} else {
@@ -475,14 +488,26 @@ func (s *Server) handleLocalCompat(w http.ResponseWriter, r *http.Request, api l
 			markAvoidanceScopes(s.forwarder.avoidance, scopes, m.ID, now)
 		}
 	}
+	usageModel := m
+	if isError {
+		usage, usageModel = usageRecord.usageForFailure(usage, m)
+	}
 	usageRecord.finish(status, usage, errorMessage)
-	credits := store.CalculateCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, m)
-	s.stats.RecordRequestFullWithCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, credits, modelKey, isError)
+	credits := store.CalculateCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, usageModel)
+	s.stats.RecordRequestFullWithCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, credits, statsModelID(usageModel), isError)
 	if writeErr != nil {
 		s.logger.ErrorWithMeta("local-compat", "响应写回失败: "+writeErr.Error(), LogMeta{Model: modelKey, Status: status, LatencyMS: time.Since(start).Milliseconds()})
 		return
 	}
 	s.logger.InfoWithMeta("local-compat", fmt.Sprintf("本地兼容接口完成: api=%s status=%d in=%d out=%d", api, status, usage.InputTokens, usage.OutputTokens), LogMeta{Model: modelKey, Status: status, LatencyMS: time.Since(start).Milliseconds()})
+}
+
+func writeLocalCompatChatFallbackJSON(w http.ResponseWriter, body []byte, convertErr error) error {
+	_, writeErr := w.Write(body)
+	if convertErr != nil {
+		return convertErr
+	}
+	return wrapLocalCompatDownstreamWriteError(writeErr)
 }
 
 func (s *Server) orderedLocalCompatCandidates(route *router.Route, affinityModelID string, scopes []string, now time.Time) []*store.Model {
@@ -847,27 +872,22 @@ func validateLocalCompatRoute(api localCompatAPI, m *store.Model) error {
 }
 
 func localCompatUpstreamURL(api localCompatAPI, m *store.Model) (string, error) {
-	baseURL := strings.TrimRight(m.BaseURL, "/")
-	endpoint := strings.TrimSpace(m.Endpoint)
-	if endpoint == "" {
+	if strings.TrimSpace(m.Endpoint) == "" {
 		return "", fmt.Errorf("接口端点不能为空，请在模型配置中完整填写端点路径")
 	}
+	upstreamURL := configuredModelUpstreamURL(m)
 	if m.DisableAutoSuffix {
-		return strings.TrimSpace(m.BaseURL), nil
+		return upstreamURL, nil
 	}
 	switch api {
 	case localCompatChat:
-		if strings.Contains(endpoint, "/responses") {
-			endpoint = strings.Replace(endpoint, "/responses", "/chat/completions", 1)
-		}
+		return replaceUpstreamPath(upstreamURL, contentMetricProtocolResponses, "/chat/completions"), nil
 	case localCompatResponses:
 		// OpenAI exposes both native endpoints. Derive /responses from a
 		// chat-configured model so both local SDK entry points remain native.
-		if strings.Contains(endpoint, "/chat/completions") {
-			endpoint = strings.Replace(endpoint, "/chat/completions", "/responses", 1)
-		}
+		return replaceUpstreamPath(upstreamURL, contentMetricProtocolChat, "/responses"), nil
 	}
-	return buildUpstreamURL(baseURL, endpoint), nil
+	return upstreamURL, nil
 }
 
 func copyLocalCompatHeaders(dst, src http.Header) {
@@ -906,22 +926,16 @@ func writeLocalCompatError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": map[string]string{"message": msg, "type": "kiro_proxy_error"}})
 }
 
-type localCompatUsage struct {
-	InputTokens      int
-	OutputTokens     int
-	CacheReadTokens  int
-	CacheWriteTokens int
-}
+type localCompatUsage = converter.ResponsesTokenUsage
 
 type localCompatStreamWriter struct {
 	dst                   http.ResponseWriter
 	flusher               http.Flusher
 	api                   localCompatAPI
 	usage                 localCompatUsage
-	pending               []byte
+	sse                   localCompatSSE
 	fullJSON              bytes.Buffer
 	isSSE                 bool
-	eventType             string
 	terminalSeen          bool
 	failureSeen           bool
 	downstreamWriteFailed bool
@@ -936,22 +950,27 @@ func copyLocalCompatResponse(ctx context.Context, w http.ResponseWriter, body io
 		err = fmt.Errorf("%w: %v", errLocalCompatDownstreamWrite, err)
 	}
 	if tracker.isSSE {
-		tracker.consumeSSE(true)
-		if err == nil {
-			switch {
-			case tracker.failureSeen:
-				err = errLocalCompatStreamProtocol
-			case !tracker.terminalSeen:
-				err = errLocalCompatStreamMissingTerminal
-			}
+		tracker.sse.finish(tracker.observeSSEEvent)
+		if tracker.failureSeen {
+			return tracker.usage, errLocalCompatStreamProtocol
 		}
-		if err != nil && !tracker.failureSeen && !tracker.downstreamWriteFailed && (ctx == nil || ctx.Err() == nil) {
+		if err == nil && !tracker.terminalSeen {
+			err = errLocalCompatStreamMissingTerminal
+		}
+		if err != nil && !tracker.downstreamWriteFailed && (ctx == nil || ctx.Err() == nil) {
 			if emitErr := tracker.emitControlledFailure(err); emitErr != nil {
 				err = fmt.Errorf("%w; emit controlled failure: %v", err, emitErr)
 			}
 		}
 	} else {
-		mergeLocalCompatUsage(&tracker.usage, api, tracker.fullJSON.Bytes())
+		data := tracker.fullJSON.Bytes()
+		if api == localCompatResponses {
+			if _, failed, detail := observeRawResponsesTerminal("", data, &tracker.usage, false); failed {
+				err = fmt.Errorf("%w: %s", errLocalCompatStreamProtocol, detail)
+			}
+		} else {
+			mergeLocalCompatUsage(&tracker.usage, api, data)
+		}
 	}
 	return tracker.usage, err
 }
@@ -965,8 +984,7 @@ func wrapLocalCompatDownstreamWriteError(err error) error {
 
 func (w *localCompatStreamWriter) Write(p []byte) (int, error) {
 	if w.isSSE {
-		w.pending = append(w.pending, p...)
-		w.consumeSSE(false)
+		w.sse.feed(p, w.observeSSEEvent)
 	} else if w.fullJSON.Len() < localCompatBodyLimit {
 		remaining := localCompatBodyLimit - w.fullJSON.Len()
 		if len(p) < remaining {
@@ -984,46 +1002,93 @@ func (w *localCompatStreamWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (w *localCompatStreamWriter) consumeSSE(final bool) {
-	for {
-		idx := bytes.IndexByte(w.pending, '\n')
-		if idx < 0 {
-			break
+type localCompatSSE struct {
+	line, data []byte
+	eventType  string
+	afterCR    bool
+	longLine   bool
+	longEvent  bool
+}
+
+func (s *localCompatSSE) feed(chunk []byte, observe func(string, []byte)) {
+	for len(chunk) > 0 {
+		if s.afterCR {
+			s.afterCR = false
+			if chunk[0] == '\n' {
+				chunk = chunk[1:]
+				continue
+			}
 		}
-		line := strings.TrimSpace(string(w.pending[:idx]))
-		w.pending = w.pending[idx+1:]
-		w.consumeSSELine(line)
-	}
-	if final && len(w.pending) > 0 {
-		w.consumeSSELine(strings.TrimSpace(string(w.pending)))
-		w.pending = nil
+		end := bytes.IndexAny(chunk, "\r\n")
+		part := chunk
+		if end >= 0 {
+			part = chunk[:end]
+		}
+		if !s.longLine {
+			if len(s.line)+len(part) > localCompatBodyLimit {
+				s.longLine = true
+			} else {
+				s.line = append(s.line, part...)
+			}
+		}
+		if end < 0 {
+			return
+		}
+		s.finishLine(observe)
+		s.afterCR = chunk[end] == '\r'
+		chunk = chunk[end+1:]
 	}
 }
 
-func (w *localCompatStreamWriter) consumeSSELine(line string) {
-	if strings.HasPrefix(line, "event:") {
-		w.eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		return
+func (s *localCompatSSE) finishLine(observe func(string, []byte)) {
+	if s.longLine {
+		s.longEvent = true
+	} else if len(s.line) == 0 {
+		s.dispatch(observe)
+	} else if field, value, found := bytes.Cut(s.line, []byte(":")); found {
+		switch string(field) {
+		case "event":
+			s.eventType = string(bytes.TrimSpace(value))
+		case "data":
+			if len(s.data)+len(value)+1 > localCompatBodyLimit {
+				s.longEvent = true
+			} else if !s.longEvent {
+				s.data = append(s.data, bytes.TrimPrefix(value, []byte(" "))...)
+				s.data = append(s.data, '\n')
+			}
+		}
 	}
-	if !strings.HasPrefix(line, "data:") {
-		return
+	s.line, s.longLine = s.line[:0], false
+}
+
+func (s *localCompatSSE) dispatch(observe func(string, []byte)) {
+	if data := bytes.TrimSpace(s.data); len(data) != 0 && !s.longEvent {
+		observe(s.eventType, data)
 	}
-	data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-	if data == "" {
-		return
+	s.data, s.eventType, s.longEvent = s.data[:0], "", false
+}
+
+func (s *localCompatSSE) finish(observe func(string, []byte)) {
+	if len(s.line) > 0 || s.longLine {
+		s.finishLine(observe)
 	}
-	if data == "[DONE]" {
+	s.dispatch(observe)
+}
+
+func (w *localCompatStreamWriter) observeSSEEvent(headerType string, data []byte) {
+	if bytes.Equal(data, []byte("[DONE]")) {
 		if w.api == localCompatChat {
 			w.terminalSeen = true
 		}
-		w.eventType = ""
 		return
 	}
-	mergeLocalCompatUsage(&w.usage, w.api, []byte(data))
-	w.observeSSETerminal(data)
-}
-
-func (w *localCompatStreamWriter) observeSSETerminal(data string) {
+	if w.api == localCompatResponses {
+		terminal, failed, _ := observeRawResponsesTerminal(headerType, data, &w.usage, w.failureSeen)
+		w.terminalSeen = w.terminalSeen || terminal
+		w.failureSeen = w.failureSeen || failed
+		return
+	}
+	mergeLocalCompatUsage(&w.usage, w.api, data)
 	var event struct {
 		Type    string          `json:"type"`
 		Error   json.RawMessage `json:"error"`
@@ -1031,28 +1096,19 @@ func (w *localCompatStreamWriter) observeSSETerminal(data string) {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
-	if json.Unmarshal([]byte(data), &event) != nil {
+	if json.Unmarshal(data, &event) != nil {
 		return
 	}
 	eventType := event.Type
 	if eventType == "" {
-		eventType = w.eventType
+		eventType = headerType
 	}
-	w.eventType = ""
 	if len(event.Error) > 0 && string(event.Error) != "null" {
 		w.failureSeen = true
 		w.terminalSeen = true
 		return
 	}
 	switch w.api {
-	case localCompatResponses:
-		switch eventType {
-		case "response.completed":
-			w.terminalSeen = true
-		case "response.failed", "response.incomplete", "error":
-			w.failureSeen = true
-			w.terminalSeen = true
-		}
 	case localCompatMessages:
 		if eventType == "message_stop" {
 			w.terminalSeen = true
@@ -1124,59 +1180,24 @@ func mergeLocalCompatUsage(dst *localCompatUsage, api localCompatAPI, body []byt
 				usageRaw = message["usage"]
 			}
 		}
-	} else if api == localCompatResponses {
-		usageRaw = responsesUsageRaw(root, contentMetricObject(root, "response"))
 	}
-	mergeUsageObject(dst, usageRaw)
+	dst.MergeJSON(usageRaw)
 }
 
-func responsesUsageRaw(root, response map[string]json.RawMessage) json.RawMessage {
+func mergeResponsesEventUsage(dst *localCompatUsage, root map[string]json.RawMessage, state converter.ResponsesTerminal) {
+	dst.MergeEvent(root["usage"], contentMetricObject(root, "response")["usage"], state)
+}
+
+func responsesProgressOutputUsage(root, response map[string]json.RawMessage) json.RawMessage {
 	if usage := response["usage"]; len(usage) > 0 {
+		if _, nestedKnown := converter.ResponsesUsageOutput(contentMetricObject(response, "usage")); !nestedKnown {
+			if _, rootKnown := converter.ResponsesUsageOutput(contentMetricObject(root, "usage")); rootKnown {
+				return root["usage"]
+			}
+		}
 		return usage
 	}
 	return root["usage"]
-}
-
-func mergeUsageObject(dst *localCompatUsage, raw json.RawMessage) {
-	if len(raw) == 0 {
-		return
-	}
-	var usage struct {
-		PromptTokens             int `json:"prompt_tokens"`
-		CompletionTokens         int `json:"completion_tokens"`
-		InputTokens              int `json:"input_tokens"`
-		OutputTokens             int `json:"output_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		PromptCacheHitTokens     int `json:"prompt_cache_hit_tokens"`
-		PromptCacheMissTokens    int `json:"prompt_cache_miss_tokens"`
-		PromptTokensDetails      struct {
-			CachedTokens     int `json:"cached_tokens"`
-			CacheWriteTokens int `json:"cache_write_tokens"`
-		} `json:"prompt_tokens_details"`
-		InputTokensDetails struct {
-			CachedTokens     int `json:"cached_tokens"`
-			CacheWriteTokens int `json:"cache_write_tokens"`
-		} `json:"input_tokens_details"`
-		CacheCreation struct {
-			Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
-			Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
-		} `json:"cache_creation"`
-	}
-	if json.Unmarshal(raw, &usage) != nil {
-		return
-	}
-	input := maxInt(usage.PromptTokens, usage.InputTokens)
-	if input == 0 && usage.PromptCacheHitTokens > 0 {
-		input = usage.PromptCacheHitTokens + usage.PromptCacheMissTokens
-	}
-	output := maxInt(usage.CompletionTokens, usage.OutputTokens)
-	cacheRead := maxInt(usage.CacheReadInputTokens, usage.PromptTokensDetails.CachedTokens, usage.InputTokensDetails.CachedTokens, usage.PromptCacheHitTokens)
-	cacheWrite := maxInt(usage.CacheCreationInputTokens, usage.CacheCreation.Ephemeral5mInputTokens+usage.CacheCreation.Ephemeral1hInputTokens, usage.PromptTokensDetails.CacheWriteTokens, usage.InputTokensDetails.CacheWriteTokens)
-	dst.InputTokens = maxInt(dst.InputTokens, input)
-	dst.OutputTokens = maxInt(dst.OutputTokens, output)
-	dst.CacheReadTokens = maxInt(dst.CacheReadTokens, cacheRead)
-	dst.CacheWriteTokens = maxInt(dst.CacheWriteTokens, cacheWrite)
 }
 
 func maxInt(values ...int) int {
@@ -1193,8 +1214,7 @@ type responsesSSEAggregator struct {
 	response  map[string]interface{}
 	text      strings.Builder
 	usage     localCompatUsage
-	pending   []byte
-	eventType string
+	sse       localCompatSSE
 	completed bool
 	failure   string
 }
@@ -1202,22 +1222,25 @@ type responsesSSEAggregator struct {
 func aggregateResponsesSSE(body io.Reader) ([]byte, localCompatUsage, error) {
 	agg := &responsesSSEAggregator{}
 	buf := make([]byte, 32*1024)
+	var readErr error
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
-			agg.pending = append(agg.pending, buf[:n]...)
-			agg.consume(false)
+			agg.sse.feed(buf[:n], agg.observeSSEEvent)
 		}
 		if err != nil {
 			if err != io.EOF {
-				return nil, agg.usage, err
+				readErr = err
 			}
 			break
 		}
 	}
-	agg.consume(true)
+	agg.sse.finish(agg.observeSSEEvent)
 	if agg.failure != "" {
-		return nil, agg.usage, fmt.Errorf("%w: responses stream reported %s", errLocalCompatStreamProtocol, agg.failure)
+		return nil, agg.usage, fmt.Errorf("%w: %s", errLocalCompatStreamProtocol, agg.failure)
+	}
+	if readErr != nil {
+		return nil, agg.usage, readErr
 	}
 	if !agg.completed {
 		return nil, agg.usage, fmt.Errorf("%w: response.completed", errLocalCompatStreamMissingTerminal)
@@ -1232,58 +1255,34 @@ func aggregateResponsesSSE(body io.Reader) ([]byte, localCompatUsage, error) {
 	return result, agg.usage, err
 }
 
-func (a *responsesSSEAggregator) consume(final bool) {
-	for {
-		idx := bytes.IndexByte(a.pending, '\n')
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimSpace(string(a.pending[:idx]))
-		a.pending = a.pending[idx+1:]
-		a.consumeLine(line)
-	}
-	if final && len(a.pending) > 0 {
-		a.consumeLine(strings.TrimSpace(string(a.pending)))
-		a.pending = nil
-	}
-}
-
-func (a *responsesSSEAggregator) consumeLine(line string) {
-	if strings.HasPrefix(line, "event:") {
-		a.eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+func (a *responsesSSEAggregator) observeSSEEvent(headerType string, data []byte) {
+	if bytes.Equal(data, []byte("[DONE]")) {
 		return
 	}
-	if !strings.HasPrefix(line, "data:") {
+	var event map[string]json.RawMessage
+	if json.Unmarshal(data, &event) != nil {
 		return
 	}
-	data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-	if data == "" || data == "[DONE]" {
+	terminal, failed, detail := observeRawResponsesTerminalPayload(headerType, event, &a.usage, a.failure != "")
+	if failed {
+		a.failure = detail
 		return
 	}
-	mergeLocalCompatUsage(&a.usage, localCompatResponses, []byte(data))
-
-	var event struct {
-		Type     string                 `json:"type"`
-		Delta    string                 `json:"delta"`
-		Response map[string]interface{} `json:"response"`
-	}
-	if json.Unmarshal([]byte(data), &event) != nil {
-		return
-	}
-	eventType := event.Type
+	eventType := contentMetricString(event, "type")
 	if eventType == "" {
-		eventType = a.eventType
+		eventType = headerType
 	}
-	switch eventType {
-	case "response.output_text.delta":
-		a.text.WriteString(event.Delta)
-	case "response.completed":
-		a.completed = true
-		if event.Response != nil {
-			a.response = event.Response
+	if terminal {
+		responseJSON := event["response"]
+		if len(responseJSON) == 0 {
+			responseJSON = data
 		}
-	case "response.incomplete", "response.failed", "error":
-		a.failure = eventType
+		var response map[string]interface{}
+		if json.Unmarshal(responseJSON, &response) == nil {
+			a.response = response
+		}
+		a.completed = true
+	} else if eventType == "response.output_text.delta" {
+		a.text.WriteString(contentMetricString(event, "delta"))
 	}
-	a.eventType = ""
 }

@@ -39,15 +39,19 @@ func TestStreamMeteringMatchesStoreCredits(t *testing.T) {
 			name:  "responses defaults",
 			model: &store.Model{Provider: "openai"},
 			run: func() []byte {
-				sse := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000000,\"output_tokens\":1000000,\"input_tokens_details\":{\"cached_tokens\":100000}}}}\n\n"
+				sse := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000000,\"output_tokens\":1000000,\"input_tokens_details\":{\"cached_tokens\":100000,\"cache_write_tokens\":50000}}}}\n\n"
 				c := NewResponsesStreamConverter(io.NopCloser(strings.NewReader(sse)), "model", 2_000_000, 0, 0, 0, 0, 1)
 				stream, err := io.ReadAll(c)
 				if err != nil {
 					t.Fatalf("read Responses stream: %v", err)
 				}
+				want := ResponsesTokenUsage{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 100_000, CacheWriteTokens: 50_000}
+				if got := c.TokenUsage(); got != want {
+					t.Fatalf("Responses token usage = %+v, want %+v", got, want)
+				}
 				return stream
 			},
-			input: 1_000_000, output: 1_000_000, read: 100_000,
+			input: 1_000_000, output: 1_000_000, read: 100_000, write: 50_000,
 		},
 		{
 			name:  "anthropic defaults",

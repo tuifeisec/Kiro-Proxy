@@ -10,16 +10,22 @@ import (
 	"strings"
 	"time"
 
+	"kiro-proxy/converter"
+
 	json "github.com/goccy/go-json"
 )
 
-const maxSSEPrecommitBuffer = 1 << 20
+const (
+	maxSSEPrecommitBuffer          = 1 << 20
+	maxResponsesSSEPrecommitBuffer = 4 << 20
+)
 
 var (
-	errSSEPrecommitTimeout        = errors.New("SSE precommit timeout")
-	errSSEPrecommitBufferExceeded = errors.New("SSE precommit buffer limit exceeded")
-	errSSEPrecommitMissingEvent   = errors.New("SSE stream ended before first valid event")
-	errSSEPrecommitUpstream       = errors.New("SSE upstream failure before commit")
+	errSSEPrecommitTimeout         = errors.New("SSE precommit timeout")
+	errSSEPrecommitBufferExceeded  = errors.New("SSE precommit buffer limit exceeded")
+	errSSEPrecommitMissingEvent    = errors.New("SSE stream ended before first valid event")
+	errSSEPrecommitUpstream        = errors.New("SSE upstream failure before commit")
+	errSSEPrecommitInvalidTerminal = errors.New("invalid SSE terminal before commit")
 )
 
 type sseProbeProtocol uint8
@@ -34,6 +40,29 @@ const (
 type sseProbeResult struct {
 	prefix []byte
 	err    error
+}
+
+type responsesPrecommitError struct {
+	cause  error
+	detail string
+	usage  localCompatUsage
+}
+
+func (e *responsesPrecommitError) Error() string {
+	if e.detail == "" {
+		return e.cause.Error()
+	}
+	return e.cause.Error() + ": " + e.detail
+}
+
+func (e *responsesPrecommitError) Unwrap() error { return e.cause }
+
+func precommitErrorUsage(err error) localCompatUsage {
+	var failure *responsesPrecommitError
+	if errors.As(err, &failure) {
+		return failure.usage
+	}
+	return localCompatUsage{}
 }
 
 // probeSSEPrecommit waits for the first valid protocol event before the
@@ -55,14 +84,13 @@ func probeSSEPrecommit(
 		return err
 	}
 
-	limit := maxBufferedBytes
-	if limit <= 0 || limit > maxSSEPrecommitBuffer {
-		limit = maxSSEPrecommitBuffer
-	}
-
 	body := resp.Body
 	protocol := sseProtocol(provider, endpoint)
-	switch upstreamContentProtocolFromResponse(resp) {
+	dispatchedProtocol := upstreamContentProtocolFromResponse(resp)
+	if dispatchedProtocol == "" {
+		dispatchedProtocol = upstreamContentProtocolFromContext(ctx)
+	}
+	switch dispatchedProtocol {
 	case contentMetricProtocolChat:
 		protocol = sseProbeChat
 	case contentMetricProtocolResponses:
@@ -71,6 +99,14 @@ func probeSSEPrecommit(
 		protocol = sseProbeAnthropic
 	case contentMetricProtocolGemini:
 		protocol = sseProbeGemini
+	}
+	maxLimit := maxSSEPrecommitBuffer
+	if protocol == sseProbeResponses {
+		maxLimit = maxResponsesSSEPrecommitBuffer
+	}
+	limit := maxBufferedBytes
+	if limit <= 0 || limit > maxLimit {
+		limit = maxLimit
 	}
 	resultCh := make(chan sseProbeResult, 1)
 	go func() {
@@ -112,8 +148,9 @@ func probeSSEPrecommit(
 
 func readUntilValidSSEEvent(body io.Reader, protocol sseProbeProtocol, limit int) ([]byte, error) {
 	prefix := make([]byte, 0, min(limit, 32*1024))
-	pending := make([]byte, 0, 4096)
 	readBuffer := make([]byte, 4096)
+	eventStart, lineStart, cursor := 0, 0, 0
+	afterCR := false
 
 	for {
 		remaining := limit - len(prefix)
@@ -123,21 +160,37 @@ func readUntilValidSSEEvent(body io.Reader, protocol sseProbeProtocol, limit int
 		n, readErr := body.Read(readBuffer[:min(len(readBuffer), remaining)])
 		if n > 0 {
 			prefix = append(prefix, readBuffer[:n]...)
-			pending = append(pending, readBuffer[:n]...)
-
-			for {
-				event, rest, complete := nextSSEEvent(pending)
-				if !complete {
+			for cursor < len(prefix) {
+				if afterCR {
+					afterCR = false
+					if prefix[cursor] == '\n' {
+						if eventStart == cursor {
+							eventStart++
+						}
+						cursor++
+						lineStart = cursor
+						continue
+					}
+				}
+				next := bytes.IndexAny(prefix[cursor:], "\r\n")
+				if next < 0 {
+					cursor = len(prefix)
 					break
 				}
-				pending = rest
-				accepted, eventErr := classifySSEEvent(protocol, event)
-				if eventErr != nil {
-					return prefix, eventErr
+				lineEnd := cursor + next
+				afterCR = prefix[lineEnd] == '\r'
+				cursor = lineEnd + 1
+				if lineEnd == lineStart {
+					accepted, eventErr := classifySSEEvent(protocol, prefix[eventStart:lineStart])
+					if eventErr != nil {
+						return prefix, eventErr
+					}
+					if accepted {
+						return prefix, nil
+					}
+					eventStart = cursor
 				}
-				if accepted {
-					return prefix, nil
-				}
+				lineStart = cursor
 			}
 		}
 
@@ -153,37 +206,20 @@ func readUntilValidSSEEvent(body io.Reader, protocol sseProbeProtocol, limit int
 	}
 }
 
-func nextSSEEvent(data []byte) (event, rest []byte, complete bool) {
-	for i := 0; i < len(data); i++ {
-		if data[i] != '\n' {
-			continue
-		}
-		lineStart := i
-		for lineStart > 0 && data[lineStart-1] != '\n' {
-			lineStart--
-		}
-		line := data[lineStart:i]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		if len(line) == 0 {
-			return data[:lineStart], data[i+1:], true
-		}
-	}
-	return nil, data, false
-}
-
 func classifySSEEvent(protocol sseProbeProtocol, event []byte) (bool, error) {
 	var eventType string
 	dataLines := make([]string, 0, 1)
 	for len(event) > 0 {
 		line := event
-		if newline := bytes.IndexByte(event, '\n'); newline >= 0 {
+		if newline := bytes.IndexAny(event, "\r\n"); newline >= 0 {
+			afterCR := event[newline] == '\r'
 			line, event = event[:newline], event[newline+1:]
+			if afterCR && len(event) > 0 && event[0] == '\n' {
+				event = event[1:]
+			}
 		} else {
 			event = nil
 		}
-		line = bytes.TrimSuffix(line, []byte{'\r'})
 		if len(line) == 0 || line[0] == ':' {
 			continue
 		}
@@ -209,10 +245,13 @@ func classifySSEEvent(protocol sseProbeProtocol, event []byte) (bool, error) {
 	}
 
 	var payload map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(data), &payload); err != nil || payload == nil {
+	if err := json.Unmarshal([]byte(data), &payload); err != nil {
 		return false, nil
 	}
-	if rawType, ok := payload["type"]; ok {
+	if payload == nil && (protocol != sseProbeResponses || !isSSEFailureEventType(eventType)) {
+		return false, nil
+	}
+	if rawType, ok := payload["type"]; ok && protocol != sseProbeResponses {
 		var payloadType string
 		if json.Unmarshal(rawType, &payloadType) == nil && payloadType != "" {
 			if eventType == "" || isSSEFailureEventType(payloadType) {
@@ -223,7 +262,7 @@ func classifySSEEvent(protocol sseProbeProtocol, event []byte) (bool, error) {
 
 	switch protocol {
 	case sseProbeResponses:
-		return classifyResponsesProbeEvent(eventType, payload, data)
+		return classifyResponsesProbeEvent(eventType, payload)
 	case sseProbeAnthropic:
 		return classifyAnthropicProbeEvent(eventType, data)
 	case sseProbeGemini:
@@ -242,27 +281,43 @@ func isSSEFailureEventType(eventType string) bool {
 	}
 }
 
-func classifyResponsesProbeEvent(eventType string, payload map[string]json.RawMessage, data string) (bool, error) {
-	if hasNonNullJSONField(payload, "error") {
-		return false, fmt.Errorf("%w: %s", errSSEPrecommitUpstream, compactProbeDetail(data))
+func classifyResponsesProbeEvent(eventType string, payload map[string]json.RawMessage) (bool, error) {
+	state := rawResponsesTerminalState(eventType, payload)
+	if state.Outcome == converter.StreamOutcomeUpstreamProtocolFailure {
+		cause := errSSEPrecommitUpstream
+		if state.InvalidCompletion {
+			cause = errSSEPrecommitInvalidTerminal
+		}
+		failure := &responsesPrecommitError{cause: cause, detail: rawResponsesTerminalDiagnostic(state, payload["incomplete_details"])}
+		mergeResponsesEventUsage(&failure.usage, payload, state)
+		return false, failure
 	}
-	switch eventType {
-	case "response.failed", "response.incomplete", "error", "response.error":
-		return false, fmt.Errorf("%w: %s", errSSEPrecommitUpstream, compactProbeDetail(data))
-	case "response.completed":
+	if state.Outcome == converter.StreamOutcomeCompleted {
 		return true, nil
-	case "response.output_text.delta", "response.function_call_arguments.delta":
+	}
+	switch state.EventType {
+	case "response.output_text.delta", "response.function_call_arguments.delta",
+		"response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta":
 		return hasNonEmptyJSONString(payload, "delta"), nil
+	case "response.output_text.done":
+		return hasNonEmptyJSONString(payload, "text"), nil
+	case "response.function_call_arguments.done":
+		return hasNonEmptyJSONString(payload, "arguments"), nil
 	case "response.output_item.added", "response.output_item.done":
 		var item struct {
 			Type string `json:"type"`
 		}
 		if rawItem := payload["item"]; len(rawItem) > 0 && json.Unmarshal(rawItem, &item) == nil {
-			return item.Type == "function_call", nil
+			return item.Type == "function_call" || item.Type == "reasoning" || item.Type == "message", nil
 		}
 		return false, nil
 	case "response.created", "response.in_progress", "response.queued":
 		return true, nil
+	case "response.content_part.added":
+		var part struct {
+			Type string `json:"type"`
+		}
+		return json.Unmarshal(payload["part"], &part) == nil && (part.Type == "output_text" || part.Type == "refusal"), nil
 	}
 	return false, nil
 }
@@ -337,13 +392,12 @@ func compactProbeDetail(data string) string {
 
 func sseProtocol(provider, endpoint string) sseProbeProtocol {
 	provider = strings.ToLower(strings.TrimSpace(provider))
-	endpoint = strings.ToLower(endpoint)
 	switch {
 	case provider == "anthropic":
 		return sseProbeAnthropic
 	case provider == "gemini":
 		return sseProbeGemini
-	case provider == "codex" || strings.Contains(endpoint, "/responses"):
+	case provider == "codex" || upstreamEndpointProtocol(endpoint) == contentMetricProtocolResponses:
 		return sseProbeResponses
 	default:
 		return sseProbeChat

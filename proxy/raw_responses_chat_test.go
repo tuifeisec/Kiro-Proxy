@@ -45,6 +45,12 @@ func TestRawResponsesUpstreamURLUsesOnlyConfiguredProtocol(t *testing.T) {
 			wantChat: true,
 		},
 		{
+			name:     "query remains opaque",
+			model:    &store.Model{Provider: "openai", BaseURL: "https://api.example/v1", Endpoint: "/responses?route=/chat/completions&tenant=%2f"},
+			wantURL:  "https://api.example/v1/responses?route=/chat/completions&tenant=%2f",
+			wantChat: false,
+		},
+		{
 			name:     "disable auto suffix uses complete base URL",
 			model:    &store.Model{Provider: "openai", BaseURL: "https://api.example/v1/chat/completions?tenant=one", Endpoint: "/responses", DisableAutoSuffix: true},
 			wantURL:  "https://api.example/v1/chat/completions?tenant=one",

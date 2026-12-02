@@ -6,9 +6,12 @@ import (
 	stdjson "encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"kiro-proxy/converter"
 
 	json "github.com/goccy/go-json"
 )
@@ -31,6 +34,11 @@ func withUpstreamContentProtocol(ctx context.Context, protocol contentMetricProt
 	return context.WithValue(ctx, upstreamContentProtocolKey{}, protocol)
 }
 
+func upstreamContentProtocolFromContext(ctx context.Context) contentMetricProtocol {
+	protocol, _ := ctx.Value(upstreamContentProtocolKey{}).(contentMetricProtocol)
+	return protocol
+}
+
 func upstreamContentProtocolFromResponse(resp *http.Response) contentMetricProtocol {
 	if resp == nil || resp.Request == nil {
 		return ""
@@ -38,8 +46,7 @@ func upstreamContentProtocolFromResponse(resp *http.Response) contentMetricProto
 	if protocol := normalizeContentMetricProtocol(strings.ToLower(strings.TrimSpace(upstreamMetadataFromResponse(resp).Protocol))); protocol != "" {
 		return protocol
 	}
-	protocol, _ := resp.Request.Context().Value(upstreamContentProtocolKey{}).(contentMetricProtocol)
-	return protocol
+	return upstreamContentProtocolFromContext(resp.Request.Context())
 }
 
 const (
@@ -82,12 +89,14 @@ type contentMetrics struct {
 	start    time.Time
 	now      func() time.Time
 
-	line         []byte
-	lineTooLarge bool
-	lineAfterCR  bool
-	eventType    string
-	data         []byte
-	dataTooLarge bool
+	line                []byte
+	lineTooLarge        bool
+	lineAfterCR         bool
+	eventType           string
+	data                []byte
+	dataTooLarge        bool
+	lastReadAt          time.Time
+	anthropicEventAtEOF bool
 
 	firstEventAt          time.Time
 	firstContentAt        time.Time
@@ -100,6 +109,7 @@ type contentMetrics struct {
 	speedOutputTokens     int
 	speedTotalTokens      int64
 	speedTotalKnown       bool
+	anthropicUsage        converter.AnthropicUsage
 	speedReasoning        int64
 	speedReasoningKnown   bool
 	speedRejected         int64
@@ -198,6 +208,7 @@ func (m *contentMetrics) consumeAt(p []byte, now time.Time) {
 	}
 
 	m.mu.Lock()
+	m.lastReadAt = now
 	for len(p) > 0 {
 		if m.lineAfterCR {
 			m.lineAfterCR = false
@@ -287,7 +298,7 @@ func (m *contentMetrics) eventLimitLocked(ordinaryLimit int) int {
 	// Data-only Responses events may declare their type after the snapshot.
 	// Share the raw usage parser's bound while inspecting possible snapshots.
 	if m.protocol == contentMetricProtocolResponses &&
-		(m.eventType == "" || m.eventType == "response.completed" || contentMetricIsResponsesMetadata(m.eventType)) {
+		(m.eventType == "" || m.eventType == "message" || m.eventType == "response.completed" || contentMetricIsResponsesMetadata(m.eventType)) {
 		return localCompatBodyLimit
 	}
 	return ordinaryLimit
@@ -335,7 +346,8 @@ func (m *contentMetrics) finishEventLocked(now time.Time) {
 	if rawType := payload["type"]; len(rawType) > 0 {
 		var payloadType string
 		if json.Unmarshal(rawType, &payloadType) == nil && payloadType != "" {
-			if eventType == "" || isContentMetricFailureType(eventType) {
+			if eventType == "" || m.protocol == contentMetricProtocolAnthropic ||
+				(m.protocol == contentMetricProtocolResponses && eventType == "message") || isContentMetricFailureType(eventType) {
 				eventType = payloadType
 			}
 		}
@@ -401,31 +413,28 @@ func (m *contentMetrics) observeLargeResponsesSnapshotLocked(data []byte) {
 		return
 	}
 	eventType := contentMetricString(payload, "type")
-	if m.eventType != "" && eventType != "" && m.eventType != eventType {
+	if m.eventType != "" && m.eventType != "message" && eventType != "" && m.eventType != eventType {
 		m.observationIncomplete = true
 		return
 	}
 	if eventType == "" {
 		eventType = m.eventType
 	}
-	if contentMetricIsResponsesMetadata(eventType) {
-		return
-	}
-	if eventType != "response.completed" {
-		m.observationIncomplete = true
-		return
-	}
+	state := rawResponsesTerminalState(m.eventType, payload)
 	response := contentMetricObject(payload, "response")
-	status, responseStatus := contentMetricString(payload, "status"), contentMetricString(response, "status")
-	if (status != "" && status != "completed") || (responseStatus != "" && responseStatus != "completed") ||
-		contentMetricRawHasValue(payload["error"]) || contentMetricRawHasValue(response["error"]) {
+	if state.Outcome == converter.StreamOutcomePending && contentMetricIsResponsesMetadata(eventType) {
+		m.observeResponsesUsageLocked(payload, response, state)
+		return
+	}
+	completed := state.Outcome == converter.StreamOutcomeCompleted
+	if !completed && !state.InvalidCompletion {
 		m.observationIncomplete = true
 		return
 	}
 	m.terminalSeen = true
 	m.gptReasoningSeen = m.gptReasoningSeen || contentMetricResponsesOutputHasReasoning(payload["output"]) ||
 		contentMetricResponsesOutputHasReasoning(response["output"])
-	m.observeResponsesUsageLocked(responsesUsageRaw(payload, response), true)
+	m.observeResponsesUsageLocked(payload, response, state)
 	m.refreshSpeedOutputTokensLocked()
 }
 
@@ -462,12 +471,22 @@ func (m *contentMetrics) finish(eof bool) {
 		m.mu.Unlock()
 		return
 	}
+	// The raw Anthropic adapter validates the last event at clean EOF.
+	if eof && m.anthropicEventAtEOF {
+		if len(m.line) != 0 || m.lineTooLarge {
+			m.finishLineLocked(m.lastReadAt)
+		}
+		m.finishEventLocked(m.lastReadAt)
+	}
 	m.finished = true
-	// A body ending without a blank line is not a complete SSE event. Likewise,
-	// a close/read error cannot prove that the full stream was observed.
-	m.complete = (eof || m.terminalSeen) && !m.observationIncomplete && len(m.line) == 0 && !m.lineTooLarge && len(m.data) == 0 &&
+	m.complete = (m.terminalSeen || (eof && !m.anthropicEventAtEOF)) && !m.observationIncomplete && len(m.line) == 0 && !m.lineTooLarge && len(m.data) == 0 &&
 		!m.dataTooLarge && m.eventType == ""
+	hook := m.takeFirstContentHookLocked()
+	firstAt, firstType := m.firstContentAt, m.firstContentType
 	m.mu.Unlock()
+	if hook != nil {
+		hook(firstAt, firstType)
+	}
 }
 
 func (m *contentMetrics) snapshot() contentMetricSnapshot {
@@ -623,17 +642,30 @@ func (m *contentMetrics) observeUsageLocked(eventType string, payload map[string
 		}
 	case contentMetricProtocolResponses:
 		response := contentMetricObject(payload, "response")
-		m.observeResponsesUsageLocked(responsesUsageRaw(payload, response), eventType == "response.completed")
+		state := rawResponsesTerminalState(m.eventType, payload)
+		completed := state.Outcome == converter.StreamOutcomeCompleted
+		if completed {
+			m.terminalSeen = true
+			m.gptReasoningSeen = m.gptReasoningSeen || contentMetricResponsesOutputHasReasoning(payload["output"]) ||
+				contentMetricResponsesOutputHasReasoning(response["output"])
+		} else if state.Outcome == converter.StreamOutcomeUpstreamProtocolFailure && !state.InvalidCompletion {
+			m.observationIncomplete = true
+		}
+		m.observeResponsesUsageLocked(payload, response, state)
 	case contentMetricProtocolAnthropic:
-		var usage map[string]json.RawMessage
+		var usage json.RawMessage
 		switch eventType {
 		case "message_start":
-			usage = contentMetricObject(contentMetricObject(payload, "message"), "usage")
-		case "message_delta":
-			usage = contentMetricObject(payload, "usage")
+			usage = contentMetricObject(payload, "message")["usage"]
+		case "message_delta", "error":
+			usage = payload["usage"]
 		}
-		if usage != nil {
-			m.observeSingleUsageLocked(usage, "output_tokens")
+		if len(usage) > 0 {
+			m.anthropicUsage.Merge(usage, eventType == "error")
+			if output := m.anthropicUsage.OutputTokens; output != nil {
+				m.speedTotalTokens, m.speedTotalKnown = int64(*output), true
+				m.refreshSpeedOutputTokensLocked()
+			}
 		}
 	case contentMetricProtocolGemini:
 		if usage := contentMetricObject(payload, "usageMetadata"); usage != nil {
@@ -655,7 +687,14 @@ func (m *contentMetrics) observeSingleUsageLocked(usage map[string]json.RawMessa
 	m.refreshSpeedOutputTokensLocked()
 }
 
-func (m *contentMetrics) observeResponsesUsageLocked(raw json.RawMessage, completed bool) {
+func (m *contentMetrics) observeResponsesUsageLocked(root, response map[string]json.RawMessage, state converter.ResponsesTerminal) {
+	completed := state.Outcome == converter.StreamOutcomeCompleted
+	var raw json.RawMessage
+	if completed {
+		raw = converter.ResponsesTerminalUsage(root["usage"], response["usage"])
+	} else {
+		raw = responsesProgressOutputUsage(root, response)
+	}
 	if len(raw) == 0 {
 		return
 	}
@@ -663,19 +702,33 @@ func (m *contentMetrics) observeResponsesUsageLocked(raw json.RawMessage, comple
 	if json.Unmarshal(raw, &usage) != nil {
 		m.speedUsageUnsupported = true
 	}
-	if completed && usage != nil {
+	output, known := converter.ResponsesUsageOutput(usage)
+	terminalSnapshot := completed || state.InvalidCompletion
+	if terminalSnapshot && usage != nil {
 		// Keep the total and breakdown from the same billable usage object.
 		m.speedTotalKnown = false
 		m.speedReasoningKnown = false
 		m.speedRejectedKnown = false
 		m.speedAudioKnown = false
-		if total, present, valid := contentMetricTokenFields(usage, "completion_tokens", "output_tokens"); present && valid {
+		if known {
 			var billed localCompatUsage
-			mergeUsageObject(&billed, raw)
-			m.speedUsageUnsupported = m.speedUsageUnsupported || int64(billed.OutputTokens) != total
+			billed.MergeJSON(raw)
+			m.speedUsageUnsupported = m.speedUsageUnsupported || billed.OutputTokens != output
 		}
 	}
-	m.observeGPTUsageLocked(usage)
+	if known {
+		if m.speedTotalKnown {
+			output = max(output, int(m.speedTotalTokens))
+		}
+		m.speedTotalTokens, m.speedTotalKnown = int64(output), true
+	} else if _, present, valid := contentMetricTokenFields(usage, "output_tokens", "completion_tokens"); present && !valid {
+		m.speedUsageUnsupported = true
+	}
+	if terminalSnapshot {
+		m.observeGPTUsageDetailsLocked(usage, nil)
+	} else {
+		m.observeGPTUsageDetailsLocked(contentMetricObject(response, "usage"), contentMetricObject(root, "usage"))
+	}
 }
 
 func (m *contentMetrics) observeGPTUsageLocked(usage map[string]json.RawMessage) {
@@ -688,38 +741,57 @@ func (m *contentMetrics) observeGPTUsageLocked(usage map[string]json.RawMessage)
 			m.speedTotalKnown = true
 		}
 	}
+	m.observeGPTUsageDetailsLocked(usage, nil)
+}
 
-	detailSources := make([]map[string]json.RawMessage, 0, 2)
-	if details := contentMetricObject(usage, "completion_tokens_details"); details != nil {
-		detailSources = append(detailSources, details)
+func (m *contentMetrics) observeGPTUsageDetailsLocked(usage, fallback map[string]json.RawMessage) {
+	completionDetails := contentMetricObject(usage, "completion_tokens_details")
+	outputDetails := contentMetricObject(usage, "output_tokens_details")
+	fallbackCompletion := contentMetricObject(fallback, "completion_tokens_details")
+	fallbackOutput := contentMetricObject(fallback, "output_tokens_details")
+	detailSources := []map[string]json.RawMessage{completionDetails, outputDetails}
+	fallbackSources := []map[string]json.RawMessage{fallbackCompletion, fallbackOutput}
+	detailCount := func(field string) (int64, bool, bool) {
+		value, present, valid := contentMetricTokenFieldsFrom(detailSources, field)
+		if present {
+			return value, present, valid
+		}
+		return contentMetricTokenFieldsFrom(fallbackSources, field)
 	}
-	if details := contentMetricObject(usage, "output_tokens_details"); details != nil {
-		detailSources = append(detailSources, details)
-	}
-	if len(detailSources) > 0 {
-		if value, present, valid := contentMetricTokenFieldsFrom(detailSources, "reasoning_tokens"); present {
-			if !valid {
-				m.speedUsageUnsupported = true
-			} else {
-				m.speedReasoning = value
-				m.speedReasoningKnown = true
+	var reasoning int64
+	var reasoningPresent, reasoningValid bool
+	if m.protocol == contentMetricProtocolResponses {
+		reasoning, reasoningPresent, reasoningValid = converter.ResponsesUsageReasoning(outputDetails, completionDetails)
+		if !reasoningPresent || !reasoningValid {
+			if value, present, valid := converter.ResponsesUsageReasoning(fallbackOutput, fallbackCompletion); present && (valid || !reasoningPresent) {
+				reasoning, reasoningPresent, reasoningValid = value, present, valid
 			}
 		}
-		if value, present, valid := contentMetricTokenFieldsFrom(detailSources, "rejected_prediction_tokens"); present {
-			if !valid {
-				m.speedUsageUnsupported = true
-			} else {
-				m.speedRejected = value
-				m.speedRejectedKnown = true
-			}
+	} else {
+		reasoning, reasoningPresent, reasoningValid = detailCount("reasoning_tokens")
+	}
+	if reasoningPresent {
+		if !reasoningValid {
+			m.speedUsageUnsupported = true
+		} else {
+			m.speedReasoning = reasoning
+			m.speedReasoningKnown = true
 		}
-		if value, present, valid := contentMetricTokenFieldsFrom(detailSources, "audio_tokens"); present {
-			if !valid {
-				m.speedUsageUnsupported = true
-			} else {
-				m.speedAudio = value
-				m.speedAudioKnown = true
-			}
+	}
+	if value, present, valid := detailCount("rejected_prediction_tokens"); present {
+		if !valid {
+			m.speedUsageUnsupported = true
+		} else {
+			m.speedRejected = value
+			m.speedRejectedKnown = true
+		}
+	}
+	if value, present, valid := detailCount("audio_tokens"); present {
+		if !valid {
+			m.speedUsageUnsupported = true
+		} else {
+			m.speedAudio = value
+			m.speedAudioKnown = true
 		}
 	}
 	m.refreshSpeedOutputTokensLocked()
@@ -1086,7 +1158,7 @@ func contentMetricTerminalEvent(protocol contentMetricProtocol, eventType string
 // Responses providers may repeat the full tool schema in these snapshots.
 func contentMetricIsResponsesMetadata(eventType string) bool {
 	switch eventType {
-	case "codex.response.metadata", "response.created", "response.in_progress":
+	case "codex.response.metadata", "response.created", "response.in_progress", "response.queued":
 		return true
 	default:
 		return false
@@ -1101,13 +1173,17 @@ func contentMetricProtocolForResponse(resp *http.Response, provider, endpoint st
 		return protocol
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
-	endpoint = strings.ToLower(strings.TrimSpace(endpoint))
+	var path string
+	if parsed, err := url.Parse(strings.TrimSpace(endpoint)); err == nil {
+		path = parsed.EscapedPath()
+	}
+	protocol, _ := openAIEndpointSuffix(path)
 	switch {
 	case provider == "anthropic":
 		return contentMetricProtocolAnthropic
-	case provider == "gemini" || strings.Contains(endpoint, "streamgeneratecontent"):
+	case provider == "gemini" || strings.Contains(strings.ToLower(path), "streamgeneratecontent"):
 		return contentMetricProtocolGemini
-	case provider == "codex" || strings.Contains(endpoint, "/responses"):
+	case provider == "codex" || protocol == contentMetricProtocolResponses:
 		return contentMetricProtocolResponses
 	default:
 		return contentMetricProtocolChat

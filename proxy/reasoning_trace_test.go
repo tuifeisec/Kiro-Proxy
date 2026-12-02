@@ -50,6 +50,7 @@ func TestResponsesToChatURLOnlyRewritesPath(t *testing.T) {
 	}{
 		{"https://responses.example.test/v1/responses?route=responses", "https://responses.example.test/v1/chat/completions?route=responses"},
 		{"https://responses.example.test/v1/responses/?route=responses", "https://responses.example.test/v1/chat/completions?route=responses"},
+		{"https://responses.example.test/tenant%2f%72esponses/v1/%72esponses/?route=%2f", "https://responses.example.test/tenant%2f%72esponses/v1/chat/completions?route=%2f"},
 	} {
 		if got := responsesToChatURL(tc.input); got != tc.want {
 			t.Fatalf("chat URL = %q, want %q", got, tc.want)

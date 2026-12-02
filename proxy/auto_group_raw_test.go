@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -411,6 +412,57 @@ func TestAutoGroupRawTypedTransportFailureKeepsClassification(t *testing.T) {
 	_ = resp.Body.Close()
 	if calls != 2 || route.Model.ID != second.ID || autoGroupHealthFailures(f, first) != 1 {
 		t.Fatal("typed transport failure was not classified by the group scheduler")
+	}
+}
+
+func TestAutoGroupRawDoesNotFailOverAfterWrittenTransportError(t *testing.T) {
+	first, second := autoGroupRawModels()
+	f := NewForwarder(nil, nil)
+	calls := 0
+	f.clients[""] = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Host == "first.invalid" {
+			httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+			return nil, io.EOF
+		}
+		return autoGroupMockResponse(req, http.StatusOK, io.NopCloser(strings.NewReader(autoGroupCompletedRaw))), nil
+	})}
+	pre := &Preflight{Body: []byte(`{"model":"auto","input":[]}`)}
+	resp, err := f.ForwardRawResponses(httptest.NewRequest(http.MethodPost, "http://runtime.local/v1/responses", nil),
+		pre, autoGroupRawRoute(first, second), autoGroupMockLogger(t))
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, io.EOF) || calls != 1 || f.load.snapshot()[first.ID] != 0 {
+		t.Fatalf("calls=%d, err=%v, leases=%v", calls, err, f.load.snapshot())
+	}
+}
+
+func TestRawResponsesWithChatPrefixDoesNotReplayWrittenPOST(t *testing.T) {
+	first, second := autoGroupRawModels()
+	first.Endpoint = "/relay/chat/completions/v1/responses?route=/chat/completions"
+	target, chat, err := rawResponsesUpstreamURL(first)
+	if err != nil || chat {
+		t.Fatalf("raw protocol target=%q chat=%t err=%v", target, chat, err)
+	}
+	f := NewForwarder(nil, nil)
+	var calls []string
+	f.clients[""] = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls = append(calls, req.Method+" "+req.URL.String())
+		if req.URL.Host == "first.invalid" {
+			httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+			return nil, io.EOF
+		}
+		return autoGroupMockResponse(req, http.StatusOK, io.NopCloser(strings.NewReader(autoGroupCompletedRaw))), nil
+	})}
+	pre := &Preflight{Body: []byte(`{"model":"auto","input":[]}`)}
+	resp, err := f.ForwardRawResponses(httptest.NewRequest(http.MethodPost, "http://runtime.local/v1/responses", nil),
+		pre, autoGroupRawRoute(first, second), autoGroupMockLogger(t))
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, io.EOF) || !errors.Is(err, errResponsesReplayUnsafe) || len(calls) != 1 || calls[0] != "POST "+target {
+		t.Fatalf("writes=%v error=%v", calls, err)
 	}
 }
 

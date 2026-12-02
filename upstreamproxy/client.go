@@ -2,6 +2,7 @@ package upstreamproxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,7 +52,7 @@ func newTransport(proxyURL *url.URL, forceHTTP2 bool) *http.Transport {
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 32,
 		MaxConnsPerHost:     0,
-		IdleConnTimeout:     5 * time.Minute,
+		IdleConnTimeout:     45 * time.Second,
 		ForceAttemptHTTP2:   forceHTTP2,
 		WriteBufferSize:     32 * 1024,
 		ReadBufferSize:      32 * 1024,
@@ -64,7 +66,7 @@ func newTransport(proxyURL *url.URL, forceHTTP2 bool) *http.Transport {
 			if tcp, ok := conn.(*net.TCPConn); ok {
 				_ = tcp.SetNoDelay(true)
 			}
-			return conn, nil
+			return &writeCountConn{Conn: conn}, nil
 		},
 		TLSHandshakeTimeout: 10 * time.Second,
 		// 大上下文 Responses 请求的模型处理时间可能超过 20 秒；
@@ -92,27 +94,75 @@ type protocolFallbackTransport struct {
 	http1UntilByUpstream map[string]time.Time
 }
 
+type writeCountConn struct {
+	net.Conn
+	written atomic.Uint64
+}
+
+func (c *writeCountConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.written.Add(uint64(n))
+	return n, err
+}
+
+// HTTP1WriteCounter reports socket writes for a non-multiplexed transport connection.
+func HTTP1WriteCounter(conn net.Conn) func() uint64 {
+	for tlsConn, ok := conn.(*tls.Conn); ok; tlsConn, ok = conn.(*tls.Conn) {
+		if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+			return nil
+		}
+		conn = tlsConn.NetConn()
+	}
+	if counted, ok := conn.(*writeCountConn); ok {
+		return counted.written.Load
+	}
+	return nil
+}
+
+type replayGuardKey struct{}
+
+var errReplayGuardRejected = errors.New("upstream transport cannot reset a request after write started")
+
+// WithReplayGuard makes the caller's send state authoritative for protocol fallback.
+func WithReplayGuard(ctx context.Context, canReplay func() bool) context.Context {
+	return context.WithValue(ctx, replayGuardKey{}, canReplay)
+}
+
 func (t *protocolFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	canReplay, _ := req.Context().Value(replayGuardKey{}).(func() bool)
+	wireReq := req
+	if canReplay != nil && req.GetBody != nil {
+		wireReq = req.WithContext(req.Context())
+		wireReq.GetBody = func() (io.ReadCloser, error) {
+			if !canReplay() {
+				return nil, errReplayGuardRejected
+			}
+			return req.GetBody()
+		}
+	}
 	if t.preferHTTP1(req, time.Now()) {
 		observeAttempt(req.Context(), false)
-		return t.fallback.RoundTrip(req)
+		return t.fallback.RoundTrip(wireReq)
 	}
 
 	observeAttempt(req.Context(), false)
-	resp, err := t.primary.RoundTrip(req)
+	resp, err := t.primary.RoundTrip(wireReq)
 	if err == nil {
 		return t.observeHTTP2Response(req, resp), nil
 	}
-	if (!isTLSHandshakeTimeout(err) && !IsHTTP2Failure(err)) || req.GetBody == nil || req.Context().Err() != nil {
+	if (!isTLSHandshakeTimeout(err) && !IsHTTP2Failure(err) && !errors.Is(err, errReplayGuardRejected)) || req.GetBody == nil || req.Context().Err() != nil {
 		return resp, err
 	}
 	t.markHTTP1(req, time.Now())
+	if canReplay != nil && !canReplay() {
+		return resp, err
+	}
 
 	body, bodyErr := req.GetBody()
 	if bodyErr != nil {
 		return nil, fmt.Errorf("HTTP/1.1 fallback body reset failed: %w", bodyErr)
 	}
-	fallbackReq := req.Clone(req.Context())
+	fallbackReq := wireReq.Clone(wireReq.Context())
 	fallbackReq.Body = body
 	observeAttempt(fallbackReq.Context(), true)
 	return t.fallback.RoundTrip(fallbackReq)

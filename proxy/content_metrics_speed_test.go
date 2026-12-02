@@ -309,6 +309,20 @@ func TestContentMetricsFailureEventsCannotCompleteMeasurement(t *testing.T) {
 	}
 }
 
+func TestContentMetricsOuterResponsesFailureWinsOverCompletedBody(t *testing.T) {
+	base := time.Unix(1_800_000_500, 0)
+	for _, padding := range []string{"", strings.Repeat("x", contentMetricMaxDataBytes)} {
+		metrics := newContentMetrics(contentMetricOptions{protocol: contentMetricProtocolResponses, start: base})
+		feedContentMetricEvent(metrics, base, "response.output_text.delta", `{"type":"response.output_text.delta","delta":"partial"}`)
+		feedContentMetricEvent(metrics, base.Add(time.Second), "response.failed",
+			`{"type":"response.completed","usage":{"output_tokens":8},"response":{"id":"resp_done","usage":null,"vendor":"`+padding+`"}}`)
+		metrics.finish(true)
+		if snapshot := metrics.snapshot(); !snapshot.contentMeasured || snapshot.measurementComplete {
+			t.Errorf("outer failure with %d padding bytes completed measurement: %+v", len(padding), snapshot)
+		}
+	}
+}
+
 func TestContentMetricsMCPArgumentsDefineToolSpeedInterval(t *testing.T) {
 	base := time.Unix(1_800_000_600, 0)
 	for _, withText := range []bool{false, true} {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"kiro-proxy/converter"
 	"net/http"
@@ -805,6 +806,10 @@ func requestWithFirstByteTimeout(
 	})
 	startedAt := time.Now()
 	resp, err := send(attemptCtx)
+	operation := upstreamRequestOperationFromContext(attemptCtx)
+	if operation == nil && resp != nil && resp.Request != nil {
+		operation = upstreamRequestOperationFromContext(resp.Request.Context())
+	}
 	timedOut := !timer.Stop()
 	if timedOut {
 		<-timeoutDone
@@ -814,7 +819,11 @@ func requestWithFirstByteTimeout(
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
+		err = operation.rejectAmbiguousReplay(err)
 		if timedOut {
+			if errors.Is(err, errResponsesReplayUnsafe) {
+				return nil, 0, fmt.Errorf("%w: %w", errFirstByteTimeout, err)
+			}
 			return nil, 0, errFirstByteTimeout
 		}
 		return nil, 0, err
@@ -824,7 +833,10 @@ func requestWithFirstByteTimeout(
 			_ = resp.Body.Close()
 		}
 		cancel()
-		return nil, 0, errFirstByteTimeout
+		if resp != nil && resp.StatusCode >= http.StatusBadRequest {
+			return nil, 0, errFirstByteTimeout
+		}
+		return nil, 0, operation.rejectAmbiguousReplay(errFirstByteTimeout)
 	}
 	if resp == nil || resp.Body == nil {
 		cancel()
@@ -837,7 +849,7 @@ func requestWithFirstByteTimeout(
 	remaining := timeout - time.Since(startedAt)
 	if remaining <= 0 {
 		_ = resp.Body.Close()
-		return nil, 0, errFirstByteTimeout
+		return nil, 0, operation.rejectAmbiguousReplay(errFirstByteTimeout)
 	}
 	var waitErr error
 	if probe != nil {
@@ -848,9 +860,9 @@ func requestWithFirstByteTimeout(
 	if waitErr != nil {
 		_ = resp.Body.Close()
 		if errors.Is(waitErr, errSSEPrecommitTimeout) {
-			return nil, 0, errFirstByteTimeout
+			waitErr = errFirstByteTimeout
 		}
-		return nil, 0, waitErr
+		return nil, 0, operation.rejectAmbiguousReplay(waitErr)
 	}
 	return resp, time.Since(startedAt), nil
 }

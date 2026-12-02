@@ -57,7 +57,7 @@ func (b *tokenSpeedHeldBody) Close() error {
 
 func TestTokenSpeedRealConvertersConsumeTerminalSSEBoundary(t *testing.T) {
 	for _, protocol := range []contentMetricProtocol{contentMetricProtocolResponses, contentMetricProtocolChat, contentMetricProtocolAnthropic, contentMetricProtocolGemini} {
-		for _, newline := range []struct{ name, value string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+		for _, newline := range []struct{ name, value string }{{"LF", "\n"}, {"CRLF", "\r\n"}, {"CR", "\r"}} {
 			for _, complete := range []bool{true, false} {
 				name := string(protocol) + "/" + newline.name + "/missing delimiter"
 				if complete {
@@ -135,8 +135,13 @@ func TestTokenSpeedRealConvertersConsumeTerminalSSEBoundary(t *testing.T) {
 					if outcome != converter.StreamOutcomeCompleted || !snapshot.measurementComplete || snapshot.speedOutputTokens != 10 || snapshot.speedDuration != time.Second {
 						t.Fatalf("terminal delimiter not consumed: outcome=%s snapshot=%+v", outcome, snapshot)
 					}
-					if script.index != len(script.chunks) {
-						t.Fatal("converter left the final SSE delimiter unread")
+					wantReads := len(script.chunks)
+					if newline.value == "\r\n" {
+						// The terminating CR is sufficient before the separately delivered LF arrives.
+						wantReads--
+					}
+					if script.index != wantReads {
+						t.Fatalf("converter read %d chunks, want %d through the terminal delimiter", script.index, wantReads)
 					}
 					_, output := stream.Usage()
 					recorder.finish(http.StatusOK, localCompatUsage{OutputTokens: output}, "")

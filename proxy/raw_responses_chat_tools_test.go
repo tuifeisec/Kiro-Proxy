@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,149 @@ func TestRawResponsesChatInterleavedToolsRemainSeparateForKiro(t *testing.T) {
 	}
 	if usage.InputTokens != 7 || usage.OutputTokens != 3 || len(assistant["tool_calls"].([]interface{})) != 2 {
 		t.Fatalf("usage or assistant tool state changed: usage=%+v assistant=%+v", usage, assistant)
+	}
+}
+
+func TestRawResponsesChatToolsWithSharedOrMissingIndex(t *testing.T) {
+	for _, index := range []string{`"index":0,`, ""} {
+		stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{` + index + `"id":"a","function":{"name":"one","arguments":"{\"a\":"}},{` + index + `"id":"b","function":{"name":"two","arguments":"{\"b\":"}}]}}]}` + "\n\n" +
+			"data: " + `{"choices":[{"delta":{"tool_calls":[{` + index + `"id":"b","function":{"arguments":"2}"}},{` + index + `"id":"a","function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+		recorder := httptest.NewRecorder()
+		_, _, assistant, err := copyChatStreamAsResponsesWithState(context.Background(), recorder, strings.NewReader(stream))
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls, _ := json.Marshal(assistant["tool_calls"])
+		want := `[{"function":{"arguments":"{\"a\":1}","name":"one"},"id":"a","type":"function"},{"function":{"arguments":"{\"b\":2}","name":"two"},"id":"b","type":"function"}]`
+		if string(calls) != want || strings.Count(recorder.Body.String(), "event: response.output_item.done") != 2 {
+			t.Fatalf("index field %q: tool state=%s, SSE=%s", index, calls, recorder.Body)
+		}
+	}
+}
+
+func TestRawResponsesChatReasoningAndDoneCompletes(t *testing.T) {
+	stream := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\ndata: [DONE]\n\n"
+	recorder := httptest.NewRecorder()
+	if _, err := copyChatStreamAsResponses(recorder, strings.NewReader(stream)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(recorder.Body.String(), "event: response.completed") {
+		t.Fatalf("completion missing: %s", recorder.Body)
+	}
+}
+
+func TestRawResponsesChatToolBindsLateID(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{\"a\":"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_actual","function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	_, _, assistant, err := copyChatStreamAsResponsesWithState(context.Background(), recorder, strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := json.Marshal(assistant["tool_calls"])
+	sse := recorder.Body.String()
+	if string(calls) != `[{"function":{"arguments":"{\"a\":1}","name":"lookup"},"id":"call_actual","type":"function"}]` ||
+		strings.Count(sse, "event: response.output_item.added") != 1 || strings.Contains(sse, `"call_0"`) {
+		t.Fatalf("tool state=%s, SSE=%s", calls, sse)
+	}
+}
+
+func TestRawResponsesChatKnownToolBindsLaterIndex(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"id":"call_actual","function":{"name":"lookup","arguments":"{\"a\":"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_actual","function":{"arguments":"1"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	_, _, assistant, err := copyChatStreamAsResponsesWithState(context.Background(), recorder, strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := json.Marshal(assistant["tool_calls"])
+	if string(calls) != `[{"function":{"arguments":"{\"a\":1}","name":"lookup"},"id":"call_actual","type":"function"}]` ||
+		strings.Count(recorder.Body.String(), "event: response.output_item.added") != 1 {
+		t.Fatalf("tool state=%s, SSE=%s", calls, recorder.Body)
+	}
+}
+
+func TestRawResponsesChatToolKeepsIdentityWhenIndexArrivesSeparately(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"id":"call_actual","function":{"name":"lookup","arguments":"{\"a\":"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	_, _, assistant, err := copyChatStreamAsResponsesWithState(t.Context(), recorder, strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := json.Marshal(assistant["tool_calls"])
+	if string(calls) != `[{"function":{"arguments":"{\"a\":1}","name":"lookup"},"id":"call_actual","type":"function"}]` ||
+		strings.Count(recorder.Body.String(), "event: response.output_item.added") != 1 {
+		t.Errorf("calls=%s SSE=%s", calls, recorder.Body)
+	}
+}
+
+func TestRawResponsesChatDoesNotMergeSeparatelyDeclaredTools(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"first","arguments":"{\"a\":"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"id":"call_0","function":{"name":"second","arguments":"{\"b\":"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"id":"call_0","index":1,"function":{"arguments":"2}"}},{"id":"actual_first","index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	_, _, assistant, err := copyChatStreamAsResponsesWithState(t.Context(), recorder, strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := json.Marshal(assistant["tool_calls"])
+	want := `[{"function":{"arguments":"{\"a\":1}","name":"first"},"id":"actual_first","type":"function"},{"function":{"arguments":"{\"b\":2}","name":"second"},"id":"call_0","type":"function"}]`
+	if string(calls) != want {
+		t.Fatalf("separate declarations were merged: calls=%s, SSE=%s", calls, recorder.Body)
+	}
+}
+
+func TestRawResponsesChatDoesNotMergeNewIDWithoutSharedIndex(t *testing.T) {
+	for _, secondIndex := range []string{"", `"index":1,`} {
+		stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"first","arguments":"{\"a\":"}}]}}]}` + "\n\n" +
+			"data: " + `{"choices":[{"delta":{"tool_calls":[{` + secondIndex + `"id":"call_0","function":{"arguments":"{\"b\":"}}]}}]}` + "\n\n" +
+			"data: " + `{"choices":[{"delta":{"tool_calls":[{"id":"actual_first","index":0,"function":{"arguments":"1}"}},{"id":"call_0","index":1,"function":{"name":"second","arguments":"2}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+		recorder := httptest.NewRecorder()
+		_, _, assistant, err := copyChatStreamAsResponsesWithState(t.Context(), recorder, strings.NewReader(stream))
+		if err != nil {
+			t.Errorf("index=%q: %v", secondIndex, err)
+			continue
+		}
+		calls, _ := json.Marshal(assistant["tool_calls"])
+		want := `[{"function":{"arguments":"{\"a\":1}","name":"first"},"id":"actual_first","type":"function"},{"function":{"arguments":"{\"b\":2}","name":"second"},"id":"call_0","type":"function"}]`
+		if string(calls) != want || strings.Count(recorder.Body.String(), "event: response.output_item.added") != 2 {
+			t.Errorf("index=%q: calls=%s, SSE=%s", secondIndex, calls, recorder.Body)
+		}
+	}
+}
+
+func TestRawResponsesChatDoesNotEmitSyntheticDuplicateCallID(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_0","function":{"name":"known","arguments":"{}"}},{"index":0,"function":{"name":"unidentified","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":3}}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	_, _, assistant, err := copyChatStreamAsResponsesWithState(t.Context(), recorder, strings.NewReader(stream))
+	sse := recorder.Body.String()
+	if err == nil || assistant != nil || strings.Contains(sse, `"unidentified"`) || !strings.Contains(sse, "event: response.failed") ||
+		!strings.Contains(sse, `"output_tokens":3`) {
+		t.Fatalf("unidentified tool escaped as a real call: assistant=%v err=%v SSE=%s", assistant, err, sse)
+	}
+}
+
+func TestRawResponsesChatIncompleteOmitsToolWithoutRealID(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"unidentified","arguments":"{"}}]},"finish_reason":"length"}],"usage":{"completion_tokens":3}}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	usage, _, assistant, err := copyChatStreamAsResponsesWithState(t.Context(), recorder, strings.NewReader(stream))
+	sse := recorder.Body.String()
+	if !errors.Is(err, errChatResponsesIncomplete) || usage.OutputTokens != 3 || assistant != nil ||
+		strings.Contains(sse, `"unidentified"`) || !strings.Contains(sse, "event: response.incomplete") {
+		t.Fatalf("unidentified tool changed incomplete terminal: usage=%+v err=%v SSE=%s", usage, err, sse)
+	}
+}
+
+func TestRawResponsesChatRejectsAnonymousDeltaForCollidingIndex(t *testing.T) {
+	stream := "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{\"a\":"}},{"index":0,"id":"b","function":{"name":"two","arguments":"{\"b\":"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	recorder := httptest.NewRecorder()
+	_, _, _, err := copyChatStreamAsResponsesWithState(context.Background(), recorder, strings.NewReader(stream))
+	if err == nil || !strings.Contains(recorder.Body.String(), "event: response.failed") ||
+		strings.Contains(recorder.Body.String(), "event: response.completed") {
+		t.Fatalf("ambiguous fragment was accepted: err=%v, SSE=%s", err, recorder.Body)
 	}
 }
 

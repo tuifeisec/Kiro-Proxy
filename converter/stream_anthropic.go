@@ -278,6 +278,13 @@ func (c *AnthropicStreamConverter) handleData(data string) {
 		c.mu.Unlock()
 	case "error":
 		c.mu.Lock()
+		usage := AnthropicUsage{
+			InputTokens: &c.inputTokens, OutputTokens: &c.outputTokens,
+			CacheRead: &c.cacheRead, CacheWrite: &c.cacheWrite,
+		}
+		usage.Merge(event["usage"], true)
+		c.inputTokens, c.outputTokens = *usage.InputTokens, *usage.OutputTokens
+		c.cacheRead, c.cacheWrite = *usage.CacheRead, *usage.CacheWrite
 		if c.outcome == StreamOutcomePending {
 			c.outcome = StreamOutcomeUpstreamProtocolFailure
 		}

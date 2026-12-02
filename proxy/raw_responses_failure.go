@@ -3,61 +3,53 @@ package proxy
 import (
 	"strings"
 
+	"kiro-proxy/converter"
+
 	json "github.com/goccy/go-json"
 )
 
-// classifyRawResponsesTerminal observes protocol state without changing the
+// observeRawResponsesTerminal observes protocol state without changing the
 // response bytes. Diagnostic values are allowlisted; upstream messages may
 // contain prompts or credentials and must never enter request_usage.
-func classifyRawResponsesTerminal(eventType string, data []byte) (terminal, failure bool, diagnostic string) {
-	var payload struct {
-		Type              string          `json:"type"`
-		Status            string          `json:"status"`
-		Error             json.RawMessage `json:"error"`
-		IncompleteDetails struct {
-			Reason string `json:"reason"`
-		} `json:"incomplete_details"`
-		Response struct {
-			Status            string          `json:"status"`
-			Error             json.RawMessage `json:"error"`
-			IncompleteDetails struct {
-				Reason string `json:"reason"`
-			} `json:"incomplete_details"`
-		} `json:"response"`
-	}
+func observeRawResponsesTerminal(eventType string, data []byte, usage *localCompatUsage, failureSeen bool) (terminal, failure bool, diagnostic string) {
+	var payload map[string]json.RawMessage
 	if json.Unmarshal(data, &payload) != nil {
 		return false, false, ""
 	}
-	if payload.Type != "" && (!isSSEFailureEventType(eventType) || isSSEFailureEventType(payload.Type)) {
-		eventType = payload.Type
+	return observeRawResponsesTerminalPayload(eventType, payload, usage, failureSeen)
+}
+
+func observeRawResponsesTerminalPayload(eventType string, payload map[string]json.RawMessage, usage *localCompatUsage, failureSeen bool) (terminal, failure bool, diagnostic string) {
+	state := rawResponsesTerminalState(eventType, payload)
+	if !failureSeen || state.Outcome != converter.StreamOutcomeCompleted {
+		mergeResponsesEventUsage(usage, payload, state)
 	}
-	status := payload.Status
-	if payload.Response.Status != "" {
-		status = payload.Response.Status
+	if state.Outcome != converter.StreamOutcomeUpstreamProtocolFailure {
+		return state.Outcome == converter.StreamOutcomeCompleted, false, ""
 	}
-	errRaw := payload.Error
-	if !rawJSONNonEmpty(errRaw) {
-		errRaw = payload.Response.Error
+	return true, true, rawResponsesTerminalDiagnostic(state, payload["incomplete_details"])
+}
+
+func rawResponsesTerminalState(eventType string, payload map[string]json.RawMessage) converter.ResponsesTerminal {
+	fields := converter.ResponsesEventFields{
+		Type: payload["type"], Status: payload["status"], Error: payload["error"], Response: payload["response"],
+		ID: payload["id"], Usage: payload["usage"],
 	}
-	failure = rawJSONNonEmpty(errRaw) || status == "failed" || status == "incomplete"
-	switch eventType {
-	case "response.failed", "response.incomplete", "response.error", "error":
-		failure = true
-	case "response.completed":
-		terminal = true
-	}
-	terminal = terminal || failure || status == "completed"
-	if !failure {
-		return terminal, false, ""
+	return fields.Terminal(eventType)
+}
+
+func rawResponsesTerminalDiagnostic(state converter.ResponsesTerminal, rootIncompleteDetails json.RawMessage) string {
+	if state.InvalidCompletion {
+		return "invalid response.completed envelope"
 	}
 	parts := make([]string, 0, 5)
-	switch eventType {
+	switch state.EventType {
 	case "response.failed", "response.incomplete", "response.error", "error":
-		parts = append(parts, "event="+eventType)
+		parts = append(parts, "event="+state.EventType)
 	default:
-		switch status {
+		switch state.Status {
 		case "failed", "incomplete":
-			parts = append(parts, "status="+status)
+			parts = append(parts, "status="+state.Status)
 		default:
 			parts = append(parts, "event=error")
 		}
@@ -67,7 +59,7 @@ func classifyRawResponsesTerminal(eventType string, data []byte) (terminal, fail
 		Type  string `json:"type"`
 		Param string `json:"param"`
 	}
-	_ = json.Unmarshal(errRaw, &detail)
+	_ = json.Unmarshal(state.Error, &detail)
 	if knownRawResponsesErrorType(detail.Type) {
 		parts = append(parts, "type="+detail.Type)
 	}
@@ -77,14 +69,27 @@ func classifyRawResponsesTerminal(eventType string, data []byte) (terminal, fail
 	if knownRawResponsesErrorParam(detail.Param) {
 		parts = append(parts, "param="+detail.Param)
 	}
-	reason := payload.IncompleteDetails.Reason
-	if payload.Response.IncompleteDetails.Reason != "" {
-		reason = payload.Response.IncompleteDetails.Reason
+	reason := ""
+	if state.Response != nil {
+		reason = rawResponsesIncompleteReason(state.Response.IncompleteDetails)
+	}
+	if reason == "" {
+		reason = rawResponsesIncompleteReason(rootIncompleteDetails)
 	}
 	if reason == "max_output_tokens" || reason == "content_filter" {
 		parts = append(parts, "reason="+reason)
 	}
-	return true, true, "raw Responses stream reported failure (" + strings.Join(parts, ", ") + ")"
+	return "raw Responses stream reported failure (" + strings.Join(parts, ", ") + ")"
+}
+
+func rawResponsesIncompleteReason(raw json.RawMessage) string {
+	var details struct {
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(raw, &details) != nil {
+		return ""
+	}
+	return details.Reason
 }
 
 func knownRawResponsesErrorType(value string) bool {

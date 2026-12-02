@@ -2,12 +2,86 @@ package upstreamproxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type failNextHTTP1Write struct {
+	net.Conn
+	fail atomic.Bool
+}
+
+func (c *failNextHTTP1Write) Write(data []byte) (int, error) {
+	if c.fail.Swap(false) {
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(data)
+}
+
+func TestTransportCanRetryZeroByteWriteOnReusedHTTP1(t *testing.T) {
+	for _, useFallback := range []bool{false, true} {
+		var posts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				posts.Add(1)
+				data, err := io.ReadAll(r.Body)
+				if err != nil || string(data) != "payload" {
+					t.Errorf("body=%q err=%v", data, err)
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		client, err := NewClient("", 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := client.Transport.(*protocolFallbackTransport)
+		transport := pool.primary.(*http.Transport)
+		if useFallback {
+			transport = pool.fallback.(*http.Transport)
+			pool.http1UntilByUpstream = map[string]time.Time{server.URL: time.Now().Add(time.Minute)}
+		}
+		dial := transport.DialContext
+		var firstConn atomic.Pointer[failNextHTTP1Write]
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			wrapped := &failNextHTTP1Write{Conn: conn}
+			firstConn.CompareAndSwap(nil, wrapped)
+			return wrapped, nil
+		}
+		resp, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		firstConn.Load().fail.Store(true)
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/responses", bytes.NewBufferString("payload"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req = req.WithContext(WithReplayGuard(req.Context(), func() bool { return true }))
+		resp, err = client.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		client.CloseIdleConnections()
+		server.Close()
+		if err != nil || posts.Load() != 1 || firstConn.Load().fail.Load() {
+			t.Errorf("reused HTTP/1.1 (fallback=%v): expected one POST after a zero-byte write, posts=%d err=%v", useFallback, posts.Load(), err)
+		}
+	}
+}
 
 type readErrorBody struct {
 	err error
@@ -29,6 +103,9 @@ func TestHandshakeFallbackReplaysBody(t *testing.T) {
 	transport := &protocolFallbackTransport{
 		primary: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			primaryCalls++
+			if req.GetBody == nil {
+				t.Error("guarded primary transport cannot reset a pre-write request body")
+			}
 			if got := req.UserAgent(); got != wantUserAgent {
 				t.Errorf("primary User-Agent = %q, want %q", got, wantUserAgent)
 			}
@@ -36,6 +113,9 @@ func TestHandshakeFallbackReplaysBody(t *testing.T) {
 		}),
 		fallback: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			fallbackCalls++
+			if req.GetBody == nil {
+				t.Error("guarded fallback transport cannot reset a pre-write request body")
+			}
 			if got := req.UserAgent(); got != wantUserAgent {
 				t.Errorf("fallback User-Agent = %q, want %q", got, wantUserAgent)
 			}
@@ -55,6 +135,7 @@ func TestHandshakeFallbackReplaysBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("User-Agent", wantUserAgent)
+	req = req.WithContext(WithReplayGuard(req.Context(), func() bool { return true }))
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
@@ -186,5 +267,63 @@ func TestStreamingTransportHasLongHeaderTimeoutAndHTTP2Keepalive(t *testing.T) {
 	fallback := newTransport(nil, false)
 	if fallback.Protocols == nil || !fallback.Protocols.HTTP1() || fallback.Protocols.HTTP2() {
 		t.Fatalf("fallback protocols = %v, want HTTP/1 only", fallback.Protocols)
+	}
+}
+
+func TestTransportRetiresIdleConnectionsWithinGatewayWindow(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		transport := newTransport(nil, http2)
+		if timeout := transport.IdleConnTimeout; timeout <= 0 || timeout > 45*time.Second {
+			t.Fatalf("HTTP/2 enabled=%v: idle timeout=%v, want at most 45s", http2, timeout)
+		}
+	}
+}
+
+func TestTransportDoesNotReplayWrittenResponsesOnHTTP1(t *testing.T) {
+	var h2Calls, h1Calls atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, err := io.ReadAll(r.Body); err != nil || string(body) != "payload" {
+			t.Errorf("request body = %q, err=%v", body, err)
+		}
+		if r.ProtoMajor == 2 {
+			h2Calls.Add(1)
+			panic(http.ErrAbortHandler)
+		}
+		h1Calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	client, err := NewClient("", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	transport := client.Transport.(*protocolFallbackTransport)
+	tlsConfig := upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	transport.primary.(*http.Transport).TLSClientConfig = tlsConfig.Clone()
+	transport.fallback.(*http.Transport).TLSClientConfig = tlsConfig.Clone()
+
+	req, err := http.NewRequest(http.MethodPost, upstream.URL+"/v1/responses", bytes.NewBufferString("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				written.Store(true)
+			}
+		},
+	}))
+	req = req.WithContext(WithReplayGuard(req.Context(), func() bool { return !written.Load() }))
+	resp, err := client.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil || !written.Load() || h2Calls.Load() != 1 || h1Calls.Load() != 0 {
+		t.Fatalf("wanted one written request and no fallback, got written=%v HTTP/2=%d HTTP/1.1=%d err=%v", written.Load(), h2Calls.Load(), h1Calls.Load(), err)
 	}
 }

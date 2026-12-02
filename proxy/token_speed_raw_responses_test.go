@@ -19,6 +19,8 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 	const tool = "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\r\n\r\n"
 	const reasoning = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"summary\"}\r\n\r\n"
 	const done = "data: {\"type\":\"response.output_text.done\",\"text\":\"hello\"}\r\n\r\n"
+	const priorUsage = "data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":12,\"output_tokens\":8}}\r\n\r\n"
+	const conflictingReasoning = `"usage":{"input_tokens":12,"output_tokens":100,"output_tokens_details":{"reasoning_tokens":60},"completion_tokens_details":{"reasoning_tokens":20}}`
 	const usage = `"usage":{"input_tokens":17,"output_tokens":268`
 	const details = `,"output_tokens_details":{"reasoning_tokens":200,"rejected_prediction_tokens":4}`
 	largeTools := `"tools":[{"description":"` + strings.Repeat("x", 70<<10) + `"}],`
@@ -47,14 +49,72 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 		{"reasoning summary part snapshot", framed(`data: {"type":"response.reasoning_summary_part.done","part":{"type":"summary_text","text":"summary"}}`) + tool,
 			framed(complete(usage + "}")), "usage_missing", "reported_output", -1, 268, 1000, false},
 		{"normal visible", text, framed(complete(usage + details + "}")), "ok", "visible_output", 64, 268, 1000, false},
+		{"top-level usage with null nested", text,
+			framed(`data: {"type":"response.completed","usage":{"output_tokens":8},"response":{"id":"resp_done","usage":null}}`),
+			"ok", "reported_output", 8, 8, 1000, false},
+		{"large top-level usage with empty nested", text,
+			framed(`data: {"type":"response.completed","usage":{"output_tokens":8},"response":{` + largeTools + `"id":"resp_done","usage":{}}}`),
+			"ok", "reported_output", 8, 8, 1000, false},
+		{"multiline large top-level usage with null nested", text,
+			framed("event: response.completed\r\ndata: {\"usage\":{\"output_tokens\":8},\r\ndata: \"response\":{" + largeTools + "\"id\":\"resp_done\",\"usage\":null}}"),
+			"ok", "reported_output", 8, 8, 1000, false},
+		{"nested explicit zero wins", text,
+			framed(`data: {"type":"response.completed","usage":{"output_tokens":8},"response":{"id":"resp_done","usage":{"output_tokens":0}}}`),
+			"insufficient_tokens", "reported_output", 0, 0, 1000, false},
+		{"missing on both snapshots", text,
+			framed(`data: {"type":"response.completed","usage":{"input_tokens":12},"response":{"id":"resp_done","usage":null}}`),
+			"usage_missing", "reported_output", -1, 0, 1000, false},
+		{"default message", text,
+			"event: message\r\n" + framed(complete(`"usage":{"output_tokens":8}`)),
+			"ok", "reported_output", 8, 8, 1000, false},
+		{"large default message", text,
+			"event: message\r\n" + framed(complete(largeTools+`"usage":{"output_tokens":8}`)),
+			"ok", "reported_output", 8, 8, 1000, false},
+		{"large completed status without type", text,
+			framed(`data: {"status":"completed",` + largeTools + `"usage":{"completion_tokens":8}}`),
+			"ok", "reported_output", 8, 8, 1000, false},
+		{"missing terminal usage preserves previous", priorUsage + text,
+			framed(complete(`"id":"resp_done"`)), "ok", "reported_output", 8, 8, 1000, false},
+		{"null terminal usage preserves previous", priorUsage + text,
+			framed(`data: {"status":"completed","usage":null}`), "ok", "reported_output", 8, 8, 1000, false},
+		{"root progress output retained alongside nested input", framed(`data: {"type":"response.in_progress","usage":{"output_tokens":8},"response":{"usage":{"input_tokens":12}}}`) + text,
+			framed(`data: {"status":"completed"}`), "ok", "reported_output", 8, 8, 1000, false},
+		{"large progress usage retained", framed(`data: {"type":"response.in_progress","usage":{"output_tokens":8},"response":{`+largeTools+`"usage":{"input_tokens":12}}}`) + text,
+			framed(`data: {"status":"completed","usage":null}`), "ok", "reported_output", 8, 8, 1000, false},
+		{"canonical output wins conflicting aliases", text,
+			framed(complete(`"usage":{"output_tokens":8,"completion_tokens":20}`)), "ok", "reported_output", 8, 8, 1000, false},
+		{"bad unselected prompt alias keeps completion", text,
+			framed(complete(`"usage":{"input_tokens":12,"prompt_tokens":"bad","output_tokens":8}`)), "ok", "reported_output", 8, 8, 1000, false},
+		{"valid completion alias replaces malformed output", text,
+			framed(complete(`"usage":{"input_tokens":12,"output_tokens":"bad","completion_tokens":8}`)), "ok", "reported_output", 8, 8, 1000, false},
+		{"native reasoning wins ordinary progress conflict",
+			framed(`data: {"type":"response.in_progress","response":{`+conflictingReasoning+"}}") + text,
+			framed(`data: {"status":"completed"}`), "ok", "visible_output", 40, 100, 1000, false},
+		{"native reasoning wins large progress conflict",
+			framed(`data: {"type":"response.in_progress","response":{`+largeTools+conflictingReasoning+"}}") + text,
+			framed(`data: {"status":"completed","usage":null}`), "ok", "visible_output", 40, 100, 1000, false},
+		{"large queued snapshot keeps measurement complete",
+			"event: response.queued\r\n" + framed(`data: {"type":"response.queued","response":{`+largeTools+`"status":"queued"}}`) + text,
+			framed(complete(`"usage":{"output_tokens":8}`)), "ok", "reported_output", 8, 8, 1000, false},
+		{"root reasoning fills nested progress output",
+			framed(`data: {"type":"response.in_progress","usage":{"output_tokens_details":{"reasoning_tokens":60}},"response":{"usage":{"output_tokens":100}}}`) + text,
+			framed(`data: {"status":"completed"}`), "ok", "visible_output", 40, 100, 1000, false},
+		{"nested reasoning fills root large queued output",
+			"event: response.queued\r\n" + framed(`data: {"type":"response.queued","usage":{"output_tokens":100},"response":{`+largeTools+
+				`"status":"queued","usage":{"output_tokens_details":{"reasoning_tokens":60}}}}`) + text,
+			framed(`data: {"status":"completed","usage":null}`), "ok", "visible_output", 40, 100, 1000, false},
+		{"empty terminal root usage clears previous", priorUsage + text,
+			framed(`data: {"status":"completed","usage":{}}`), "usage_missing", "reported_output", -1, 0, 1000, false},
+		{"zero terminal usage clears previous", priorUsage + text,
+			framed(complete(`"usage":{"prompt_tokens":0,"completion_tokens":0}`)), "insufficient_tokens", "reported_output", 0, 0, 1000, false},
 		{"pure CR visible", strings.ReplaceAll(text, "\r\n", "\r"), strings.ReplaceAll(framed(complete(usage+details+"}")), "\r\n", "\r"), "ok", "visible_output", 64, 268, 1000, false},
 		{"explicit event name", text, "event: response.completed\r\n" + framed(`data: {"response":{"status":"completed",`+largeTools+usage+details+"}}}"),
 			"ok", "visible_output", 64, 268, 1000, false},
 		{"invalid bytes inside large snapshot", text, framed(complete(largeTools + `"ignored":[1,],` + usage + details + "}")),
 			"incomplete", "reported_output", -1, 268, 1000, false},
-		{"malformed terminal usage discarded by billing", text,
+		{"malformed terminal usage fails the response", text,
 			framed(complete(largeTools + `"usage":{"input_tokens":"17","output_tokens":268` + details + "}")),
-			"usage_missing", "visible_output", -1, 0, 1000, false},
+			"failed", "visible_output", -1, 0, 1000, false},
 		{"terminal usage key is case sensitive", text,
 			framed(complete(largeTools + `"Usage":{"output_tokens":268}`)),
 			"usage_missing", "reported_output", -1, 0, 1000, false},
@@ -159,6 +219,12 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 					item.TokenRateStatus, item.SpeedBasis, item.SpeedOutputTokens, item.OutputTokens, item.FirstContentMS,
 					item.LastContentMS, item.SpeedDurationNS, item.ContentMeasurementComplete, item.Success)
 			}
+			if tc.status == "failed" && item.Success {
+				t.Fatal("failed terminal was recorded as a successful request")
+			}
+			if tc.name == "terminal missing blank line" && !item.Success {
+				t.Fatal("complete terminal at EOF did not settle request usage successfully")
+			}
 			if tc.status == "ok" {
 				if item.TokensPerSecond == nil || *item.TokensPerSecond != float64(tc.speedTokens-1) ||
 					item.LastContentMS != 2000 || item.SpeedDurationNS != int64(time.Second) {
@@ -179,7 +245,7 @@ func TestTokenSpeedRawResponsesRequestUsage(t *testing.T) {
 		samples += row.GenerationSpeedSamples
 		sum += row.GenerationSpeedSum
 	}
-	if samples != 6 || sum != 582 {
+	if samples != 24 || sum != 836 {
 		t.Fatalf("daily speed samples=%d sum=%f", samples, sum)
 	}
 }

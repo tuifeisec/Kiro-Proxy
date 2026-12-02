@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,12 +53,14 @@ const (
 var (
 	errUpstreamErrorBodyTimeout  = errors.New("upstream error response body timeout")
 	errUpstreamErrorBodyTooLarge = errors.New("upstream error response body too large")
+	errResponsesReplayUnsafe     = errors.New("上游请求发送状态不明确，拒绝重放")
 )
 
 type upstreamSendState uint8
 
 const (
 	upstreamSendNotStarted upstreamSendState = iota
+	upstreamHTTP2Dispatched
 	upstreamSendWriteStarted
 	upstreamSendWritten
 	upstreamResponseHeaders
@@ -72,7 +76,13 @@ type upstreamRequestOperation struct {
 }
 
 type upstreamAttemptState struct {
-	state atomic.Uint32
+	state      atomic.Uint32
+	http1Write atomic.Pointer[upstreamHTTP1Write]
+}
+
+type upstreamHTTP1Write struct {
+	count func() uint64
+	start uint64
 }
 
 func newUpstreamRequestOperation() *upstreamRequestOperation {
@@ -93,17 +103,58 @@ func (a *upstreamAttemptState) mark(state upstreamSendState) {
 	if a == nil {
 		return
 	}
-	a.state.Store(uint32(state))
+	next := uint32(state)
+	for current := a.state.Load(); current < next; current = a.state.Load() {
+		if a.state.CompareAndSwap(current, next) {
+			return
+		}
+	}
 }
 
 func (a *upstreamAttemptState) current() upstreamSendState {
 	if a == nil {
 		return upstreamSendNotStarted
 	}
-	return upstreamSendState(a.state.Load())
+	state := upstreamSendState(a.state.Load())
+	if state < upstreamSendWriteStarted {
+		if wire := a.http1Write.Load(); wire != nil && wire.count() > wire.start {
+			return upstreamSendWriteStarted
+		}
+	}
+	return state
 }
 
-func responsesOrCodexRequest(model *store.Model, body []byte, upstreamURL string) bool {
+func (a *upstreamAttemptState) observeConn(info httptrace.GotConnInfo) {
+	if a == nil {
+		return
+	}
+	a.mark(a.current())
+	if tlsConn, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok &&
+		tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+		// The transport may return on cancellation before the HTTP/2 writer reports headers.
+		a.http1Write.Store(nil)
+		a.mark(upstreamHTTP2Dispatched)
+		return
+	}
+	if count := upstreamproxy.HTTP1WriteCounter(info.Conn); count != nil {
+		a.http1Write.Store(&upstreamHTTP1Write{count: count, start: count()})
+	} else {
+		a.http1Write.Store(nil)
+	}
+}
+
+func (a *upstreamAttemptState) canReplay() bool {
+	return a.current() == upstreamSendNotStarted
+}
+
+func (a *upstreamAttemptState) markRequestWrite(state upstreamSendState) {
+	// HTTP/1.1 callbacks may run before the transport flushes its buffer.
+	if a != nil && a.http1Write.Load() == nil {
+		a.mark(state)
+	}
+}
+
+func responsesOrCodexRequest(ctx context.Context, model *store.Model, upstreamURL string) bool {
 	if model == nil {
 		return false
 	}
@@ -113,22 +164,32 @@ func responsesOrCodexRequest(model *store.Model, body []byte, upstreamURL string
 	if !strings.EqualFold(strings.TrimSpace(model.Provider), "openai") {
 		return false
 	}
-	if endpoint := strings.ToLower(strings.TrimSpace(upstreamURL)); strings.Contains(endpoint, "/chat/completions") {
-		return false
-	} else if strings.Contains(endpoint, "/responses") {
-		return true
+	protocol := upstreamEndpointProtocol(upstreamURL)
+	if protocol == "" {
+		protocol = upstreamContentProtocolFromContext(ctx)
 	}
-	endpoint := strings.ToLower(strings.TrimSpace(model.Endpoint))
-	return strings.Contains(endpoint, "/responses") && !strings.Contains(endpoint, "/chat/completions")
+	if protocol == "" {
+		protocol = upstreamEndpointProtocol(model.Endpoint)
+	}
+	return protocol == contentMetricProtocolResponses
 }
 
-func (o *upstreamRequestOperation) recordAttempt(model *store.Model, body []byte, upstreamURL string, attempt *upstreamAttemptState) {
+func upstreamEndpointProtocol(target string) contentMetricProtocol {
+	parsed, err := url.Parse(strings.TrimSpace(target))
+	if err != nil {
+		return ""
+	}
+	protocol, _ := openAIEndpointSuffix(parsed.EscapedPath())
+	return protocol
+}
+
+func (o *upstreamRequestOperation) recordAttempt(responsesLike bool, attempt *upstreamAttemptState) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
 	o.lastAttempt = attempt
-	o.lastResponsesLike = responsesOrCodexRequest(model, body, upstreamURL)
+	o.lastResponsesLike = responsesLike
 	o.mu.Unlock()
 }
 
@@ -141,7 +202,23 @@ func (o *upstreamRequestOperation) allowsProtocolFallback() bool {
 	if !o.lastResponsesLike {
 		return true
 	}
-	return o.lastAttempt == nil || o.lastAttempt.current() < upstreamSendWriteStarted
+	return o.lastAttempt.canReplay()
+}
+
+func (o *upstreamRequestOperation) rejectAmbiguousReplay(err error) error {
+	if o == nil || errors.Is(err, errSSEPrecommitUpstream) || errors.Is(err, errResponsesReplayUnsafe) {
+		return err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.lastResponsesLike && !o.lastAttempt.canReplay() {
+		return responsesReplayError(o.lastAttempt, err)
+	}
+	return err
+}
+
+func responsesReplayError(attempt *upstreamAttemptState, cause error) error {
+	return fmt.Errorf("%w (%s): %w", errResponsesReplayUnsafe, requestOperationState(attempt), cause)
 }
 
 type upstreamContextKey struct{}
@@ -168,11 +245,13 @@ func withUpstreamOperation(ctx context.Context, attempt *upstreamAttemptState) c
 		return ctx
 	}
 	trace := &httptrace.ClientTrace{
+		GotConn:      attempt.observeConn,
+		WroteHeaders: func() { attempt.markRequestWrite(upstreamSendWriteStarted) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err != nil {
-				attempt.mark(upstreamSendWriteStarted)
+				attempt.markRequestWrite(upstreamSendWriteStarted)
 			} else {
-				attempt.mark(upstreamSendWritten)
+				attempt.markRequestWrite(upstreamSendWritten)
 			}
 		},
 		GotFirstResponseByte: func() {
@@ -182,35 +261,11 @@ func withUpstreamOperation(ctx context.Context, attempt *upstreamAttemptState) c
 	return httptrace.WithClientTrace(ctx, trace)
 }
 
-func shouldRetryResponsesTransport(model *store.Model, body []byte, upstreamURL string, attempt *upstreamAttemptState) bool {
-	if !responsesOrCodexRequest(model, body, upstreamURL) {
-		return true
-	}
-	return attempt == nil || attempt.current() < upstreamSendWriteStarted
-}
-
-func shouldRetryResponsesStatus(model *store.Model, body []byte, upstreamURL string, attempt *upstreamAttemptState) bool {
-	if !responsesOrCodexRequest(model, body, upstreamURL) {
-		return true
-	}
-	return attempt == nil || attempt.current() < upstreamEventSeen
-}
-
-func shouldRetryResponsesPrecommit(model *store.Model, body []byte, upstreamURL string, attempt *upstreamAttemptState) bool {
-	if !responsesOrCodexRequest(model, body, upstreamURL) {
-		return true
-	}
-	return attempt == nil || attempt.current() < upstreamEventSeen
-}
-
-func shouldRetryUpstreamStatusForRequest(status int, model *store.Model, body []byte, upstreamURL string, attempt *upstreamAttemptState) bool {
+func shouldRetryUpstreamStatusForRequest(status int, responsesLike bool, attempt *upstreamAttemptState) bool {
 	if !shouldRetryUpstreamStatus(status) {
 		return false
 	}
-	if responsesOrCodexRequest(model, body, upstreamURL) && status == http.StatusInternalServerError {
-		return false
-	}
-	return shouldRetryResponsesStatus(model, body, upstreamURL, attempt)
+	return !responsesLike || status != http.StatusInternalServerError && (attempt == nil || attempt.current() < upstreamEventSeen)
 }
 
 func requestOperationState(attempt *upstreamAttemptState) string {
@@ -220,6 +275,8 @@ func requestOperationState(attempt *upstreamAttemptState) string {
 	switch attempt.current() {
 	case upstreamSendNotStarted:
 		return "not_started"
+	case upstreamHTTP2Dispatched:
+		return "http2_dispatched"
 	case upstreamSendWriteStarted:
 		return "write_started"
 	case upstreamSendWritten:
@@ -513,6 +570,9 @@ func (f *Forwarder) Forward(req *http.Request, pre *Preflight, route *router.Rou
 		})
 		if err != nil {
 			lease.release()
+			if pre != nil {
+				pre.usage.rememberProbeFailure(model, err)
+			}
 			return nil, err
 		}
 		if hasImage && resp.StatusCode == http.StatusBadRequest {
@@ -823,6 +883,9 @@ func (f *Forwarder) forwardModelGroup(req *http.Request, pre *Preflight, route *
 			}
 			if err != nil {
 				lease.release()
+				if pre != nil {
+					pre.usage.rememberProbeFailure(model, err)
+				}
 				if req.Context().Err() != nil {
 					if rawResponses {
 						f.health.neutral(model)
@@ -870,6 +933,9 @@ func (f *Forwarder) forwardModelGroup(req *http.Request, pre *Preflight, route *
 						"candidate":     candidateIndex,
 					},
 				})
+				if errors.Is(err, errResponsesReplayUnsafe) {
+					return nil, fmt.Errorf("模型组 %s 请求失败: %w", route.Group.Name, err)
+				}
 				continue
 			}
 			if resp.Body == nil {
@@ -1487,6 +1553,7 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 		operation = newUpstreamRequestOperation()
 	}
 	chatRequest := isOpenAIChatUpstream(m, url)
+	responsesLike := responsesOrCodexRequest(ctx, m, url)
 	traceID := ""
 	if chatRequest {
 		traceID = operationRequestID(operation)
@@ -1534,7 +1601,6 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 			logOpenAIChatRequest(logger, m, url, body, traceID, attemptNumber)
 		}
 		attemptState := &upstreamAttemptState{}
-		operation.recordAttempt(m, body, url, attemptState)
 		var identity *upstreamUserAgentTrace
 		if logger != nil {
 			attemptCtx, identity = withUpstreamUserAgentTrace(attemptCtx)
@@ -1561,8 +1627,8 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 				}
 				logger.Error("forwarder", fmt.Sprintf("请求失败 (attempt %d): %v", attempt, loggedErr))
 			}
-			if !shouldRetryResponsesTransport(m, body, url, attemptState) {
-				return nil, fmt.Errorf("上游请求发送状态不明确，拒绝重放 (%s): %w", requestOperationState(attemptState), lastErr)
+			if errors.Is(err, errResponsesReplayUnsafe) {
+				return nil, err
 			}
 			transportRetries++
 			if transportRetries > maxTransportRetries {
@@ -1577,7 +1643,7 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 			cancelAttempt()
 		}
 
-		if shouldRetryUpstreamStatusForRequest(resp.StatusCode, m, body, url, attemptState) && attempt < maxRetries {
+		if shouldRetryUpstreamStatusForRequest(resp.StatusCode, responsesLike, attemptState) && attempt < maxRetries {
 			if chatRequest {
 				info, definitive, inspectErr := inspectOpenAIChatRetryError(resp)
 				metadata := openAIChatErrorMetadata(info, traceID, attemptNumber)
@@ -1618,6 +1684,7 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 		if !preserveRawResponse && shouldProbeSSEPrecommit(resp, body, m, url) {
 			probeErr := probeSSEPrecommit(attemptCtx, resp, m.Provider, url, time.Until(deadline), 0)
 			if probeErr != nil {
+				usage.rememberProbeFailure(m, probeErr)
 				if resp.Body != nil {
 					_ = resp.Body.Close()
 				}
@@ -1627,14 +1694,14 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
+				if responsesLike && !attemptState.canReplay() && !errors.Is(probeErr, errSSEPrecommitUpstream) {
+					return nil, responsesReplayError(attemptState, probeErr)
+				}
 				if !time.Now().Before(deadline) {
 					lastErr = context.DeadlineExceeded
 					break
 				}
 				logger.Warn("forwarder", fmt.Sprintf("上游流在首个有效事件前失败 (attempt %d): %v", attempt, probeErr))
-				if !shouldRetryResponsesPrecommit(m, body, url, attemptState) && !errors.Is(probeErr, errSSEPrecommitUpstream) {
-					return nil, fmt.Errorf("Responses 上游已发送但首事件前失败，拒绝重放 (%s): %w", requestOperationState(attemptState), probeErr)
-				}
 				transportRetries++
 				if transportRetries > maxTransportRetries {
 					return nil, fmt.Errorf("上游失败（流式预提交重试 %d 次）: %w", maxTransportRetries, lastErr)
@@ -1652,6 +1719,9 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if resp.StatusCode < http.StatusBadRequest && responsesLike && !attemptState.canReplay() {
+				return nil, responsesReplayError(attemptState, context.DeadlineExceeded)
 			}
 			lastErr = context.DeadlineExceeded
 			break
@@ -1721,14 +1791,19 @@ func (f *Forwarder) doRequest(ctx context.Context, url string, body []byte, m *s
 }
 
 func (f *Forwarder) doRequestWithOperation(ctx context.Context, url string, body []byte, m *store.Model, sessionID string, operation *upstreamRequestOperation, attempt *upstreamAttemptState, usage *requestUsageRecorder) (*http.Response, error) {
+	contextOperation := upstreamRequestOperationFromContext(ctx)
 	if operation == nil {
-		operation = upstreamRequestOperationFromContext(ctx)
+		operation = contextOperation
 	}
-	if operation != nil && attempt == nil {
+	responsesLike := responsesOrCodexRequest(ctx, m, url)
+	if (operation != nil || responsesLike) && attempt == nil {
 		attempt = &upstreamAttemptState{}
 	}
+	if responsesLike {
+		ctx = upstreamproxy.WithReplayGuard(ctx, attempt.canReplay)
+	}
 	if operation != nil {
-		operation.recordAttempt(m, body, url, attempt)
+		operation.recordAttempt(responsesLike, attempt)
 	}
 	if operation != nil {
 		operation.requestID = strings.TrimSpace(operation.requestID)
@@ -1736,8 +1811,8 @@ func (f *Forwarder) doRequestWithOperation(ctx context.Context, url string, body
 			operation.requestID = uuid.NewString()
 		}
 	}
-	if attempt != nil {
-		attempt.mark(upstreamSendNotStarted)
+	if operation != contextOperation {
+		ctx = withUpstreamRequestOperation(ctx, operation)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -1805,6 +1880,12 @@ func (f *Forwarder) doRequestWithOperation(ctx context.Context, url string, body
 		req = req.WithContext(withUpstreamOperation(ctx, attempt))
 	}
 	resp, err := client.Do(req)
+	if resp != nil {
+		attempt.mark(upstreamResponseHeaders)
+	}
+	if err != nil && responsesLike && !attempt.canReplay() {
+		return resp, responsesReplayError(attempt, err)
+	}
 	if err == nil {
 		wrapUpstreamReadIdleTimeout(resp, upstreamReadIdleTimeout)
 		usage.observeUpstreamContent(resp, m, url)

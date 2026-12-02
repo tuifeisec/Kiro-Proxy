@@ -202,5 +202,6 @@ func isOpenAIChatUpstream(model *store.Model, upstreamURL string) bool {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return false
 	}
-	return strings.HasSuffix(u.Path, "/chat/completions")
+	protocol, _ := openAIEndpointSuffix(u.EscapedPath())
+	return protocol == contentMetricProtocolChat && strings.HasSuffix(u.Path, "/chat/completions")
 }

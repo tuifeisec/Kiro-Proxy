@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -63,6 +64,22 @@ func prepareRawResponsesAnthropicBody(body []byte, pre *Preflight, model *store.
 		pendingThinking = nil
 		anthropicMessages = append(anthropicMessages, map[string]interface{}{"role": "user", "content": content})
 	}
+	appendToolResult := func(callID string, content interface{}) {
+		block := map[string]interface{}{"type": "tool_result", "tool_use_id": callID, "content": content}
+		if last := len(anthropicMessages) - 1; last >= 0 && anthropicMessages[last]["role"] == "user" {
+			blocks, _ := anthropicMessages[last]["content"].([]interface{})
+			if len(blocks) > 0 {
+				previous, _ := blocks[len(blocks)-1].(map[string]interface{})
+				if previous["type"] == "tool_result" {
+					skipped.Orphaned += len(pendingThinking)
+					pendingThinking = nil
+					anthropicMessages[last]["content"] = append(blocks, block)
+					return
+				}
+			}
+		}
+		appendUser([]interface{}{block})
+	}
 	appendAssistant := func(blocks []interface{}) {
 		blocks = append(pendingThinking, blocks...)
 		pendingThinking = nil
@@ -106,14 +123,7 @@ func prepareRawResponsesAnthropicBody(body []byte, pre *Preflight, model *store.
 			if err != nil {
 				return nil, fmt.Errorf("raw Responses function call: %w", err)
 			}
-			arguments := decodeRawValue(message["arguments"])
-			if text, ok := arguments.(string); ok {
-				var decoded interface{}
-				if json.Unmarshal([]byte(text), &decoded) == nil {
-					arguments = decoded
-				}
-			}
-			appendAssistant([]interface{}{map[string]interface{}{"type": "tool_use", "id": id, "name": name, "input": arguments}})
+			appendAssistant([]interface{}{map[string]interface{}{"type": "tool_use", "id": id, "name": name, "input": anthropicToolInput(message["arguments"])}})
 			continue
 		}
 		if itemType == "function_call_output" {
@@ -121,7 +131,7 @@ func prepareRawResponsesAnthropicBody(body []byte, pre *Preflight, model *store.
 			if err != nil {
 				return nil, fmt.Errorf("raw Responses function call output: %w", err)
 			}
-			appendUser([]interface{}{map[string]interface{}{"type": "tool_result", "tool_use_id": callID, "content": decodeRawValue(message["output"])}})
+			appendToolResult(callID, decodeRawValue(message["output"]))
 			continue
 		}
 		role, err := rawStringField(message, "role")
@@ -131,7 +141,7 @@ func prepareRawResponsesAnthropicBody(body []byte, pre *Preflight, model *store.
 		content := decodeRawValue(message["content"])
 		switch role {
 		case "system", "developer":
-			text, ok := content.(string)
+			text, ok := anthropicSystemText(content)
 			if !ok {
 				return nil, fmt.Errorf("raw Responses %s content must be text for Anthropic", role)
 			}
@@ -150,7 +160,7 @@ func prepareRawResponsesAnthropicBody(body []byte, pre *Preflight, model *store.
 			if err != nil {
 				return nil, err
 			}
-			appendUser([]interface{}{map[string]interface{}{"type": "tool_result", "tool_use_id": callID, "content": content}})
+			appendToolResult(callID, content)
 		default:
 			convertedContent := anthropicContent(content)
 			if convertedContent == nil {
@@ -294,10 +304,59 @@ func encodeRawArguments(value interface{}) (string, error) {
 	}
 	return string(encoded), nil
 }
+
+func anthropicToolInput(raw json.RawMessage) map[string]interface{} {
+	value := decodeRawValue(raw)
+	if text, ok := value.(string); ok {
+		if err := json.Unmarshal([]byte(text), &value); err != nil {
+			return map[string]interface{}{}
+		}
+	}
+	if object, ok := value.(map[string]interface{}); ok && object != nil {
+		return object
+	}
+	return map[string]interface{}{}
+}
+
+func anthropicBlockText(part interface{}) (string, bool) {
+	block, _ := part.(map[string]interface{})
+	switch block["type"] {
+	case "input_text", "output_text", "text":
+		text, ok := block["text"].(string)
+		return text, ok
+	}
+	return "", false
+}
+
+func anthropicSystemText(content interface{}) (string, bool) {
+	switch content := content.(type) {
+	case string:
+		return content, true
+	case []interface{}:
+		var text strings.Builder
+		for _, part := range content {
+			value, ok := anthropicBlockText(part)
+			if !ok {
+				return "", false
+			}
+			text.WriteString(value)
+		}
+		return text.String(), true
+	}
+	return "", false
+}
+
 func anthropicAssistantContent(message map[string]json.RawMessage, content interface{}) ([]interface{}, error) {
 	blocks := make([]interface{}, 0, 2)
 	if text, ok := content.(string); ok && text != "" {
 		blocks = append(blocks, map[string]interface{}{"type": "text", "text": text})
+	}
+	if parts, ok := content.([]interface{}); ok {
+		for _, part := range parts {
+			if text, ok := anthropicBlockText(part); ok && text != "" {
+				blocks = append(blocks, map[string]interface{}{"type": "text", "text": text})
+			}
+		}
 	}
 	var calls []map[string]json.RawMessage
 	if raw := message["tool_calls"]; len(raw) > 0 {
@@ -318,14 +377,7 @@ func anthropicAssistantContent(message map[string]json.RawMessage, content inter
 		if err != nil {
 			return nil, err
 		}
-		input := decodeRawValue(function["arguments"])
-		if argument, ok := input.(string); ok {
-			var decoded interface{}
-			if json.Unmarshal([]byte(argument), &decoded) == nil {
-				input = decoded
-			}
-		}
-		blocks = append(blocks, map[string]interface{}{"type": "tool_use", "id": id, "name": name, "input": input})
+		blocks = append(blocks, map[string]interface{}{"type": "tool_use", "id": id, "name": name, "input": anthropicToolInput(function["arguments"])})
 	}
 	if len(blocks) == 0 {
 		blocks = append(blocks, map[string]interface{}{"type": "text", "text": " "})
@@ -423,16 +475,37 @@ func adaptRawAnthropicResponse(ctx context.Context, resp *http.Response) (*http.
 	resp.Trailer = nil
 	return resp, nil
 }
-func anthropicResponsesUsage(usage localCompatUsage) map[string]interface{} {
-	return map[string]interface{}{
-		"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens,
-		"total_tokens": usage.InputTokens + usage.OutputTokens,
-		"input_tokens_details": map[string]int{
-			"cached_tokens":      usage.CacheReadTokens,
-			"cache_write_tokens": usage.CacheWriteTokens,
-		},
-		"cache_creation_input_tokens": usage.CacheWriteTokens,
+func anthropicResponsesUsage(usage converter.AnthropicUsage, status string) map[string]interface{} {
+	completed := status == "completed"
+	if !completed && usage == (converter.AnthropicUsage{}) {
+		return nil
 	}
+	read, write := anthropicUsageCount(usage.CacheRead), anthropicUsageCount(usage.CacheWrite)
+	input := anthropicUsageCount(usage.InputTokens) + read + write
+	output := anthropicUsageCount(usage.OutputTokens)
+	result := make(map[string]interface{}, 5)
+	inputKnown, outputKnown := completed || usage.InputTokens != nil, completed || usage.OutputTokens != nil
+	if inputKnown {
+		result["input_tokens"] = input
+	}
+	if outputKnown {
+		result["output_tokens"] = output
+	}
+	if inputKnown && outputKnown {
+		result["total_tokens"] = input + output
+	}
+	details := make(map[string]int, 2)
+	if completed || usage.CacheRead != nil {
+		details["cached_tokens"] = read
+	}
+	if completed || usage.CacheWrite != nil {
+		details["cache_write_tokens"] = write
+		result["cache_creation_input_tokens"] = write
+	}
+	if len(details) > 0 {
+		result["input_tokens_details"] = details
+	}
+	return result
 }
 
 func anthropicStreamError(raw json.RawMessage) map[string]string {
@@ -459,12 +532,12 @@ func anthropicStreamError(raw json.RawMessage) map[string]string {
 	return result
 }
 
-func writeAnthropicStreamFailure(write func(string, interface{}) error, responseID, model string, raw json.RawMessage) error {
+func writeAnthropicStreamFailure(write func(string, interface{}) error, responseID, model string, raw json.RawMessage, usage converter.AnthropicUsage) error {
 	return write("response.failed", map[string]interface{}{
 		"type": "response.failed",
 		"response": map[string]interface{}{
 			"id": responseID, "object": "response", "status": "failed", "model": model,
-			"error": anthropicStreamError(raw),
+			"error": anthropicStreamError(raw), "usage": anthropicResponsesUsage(usage, "failed"),
 		},
 	})
 }
@@ -472,13 +545,16 @@ func writeAnthropicStreamFailure(write func(string, interface{}) error, response
 func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 	scanner := bufio.NewScanner(source)
 	scanner.Buffer(make([]byte, 64*1024), localCompatBodyLimit)
+	scanner.Split(splitAnthropicSSELines())
 	responseID, model := "resp_anthropic", ""
 	created, terminal := false, false
 	toolIDs := make(map[int]string)
 	toolNames := make(map[int]string)
 	toolArguments := make(map[int]*strings.Builder)
+	closedTools := make(map[int]bool)
+	var ignoredBlocks map[int]bool
 	var reasoning anthropicStreamReasoning
-	var usage localCompatUsage
+	var usage converter.AnthropicUsage
 	stopReason := "end_turn"
 	write := func(event string, payload interface{}) error {
 		encoded, err := json.Marshal(payload)
@@ -499,20 +575,22 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 		if err := ensure(); err != nil {
 			return err
 		}
-		if err := writeAnthropicStreamFailure(write, responseID, model, raw); err != nil {
+		if err := writeAnthropicStreamFailure(write, responseID, model, raw, usage); err != nil {
 			return err
 		}
 		return cause
 	}
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
-			continue
+	for {
+		data, err := readAnthropicSSEData(scanner)
+		if err == io.EOF {
+			break
 		}
-		if !strings.HasPrefix(line, "data:") {
-			return fail(nil, fmt.Errorf("Anthropic stream contains unsupported SSE line"))
+		if err != nil {
+			if terminal {
+				return err
+			}
+			return fail(nil, err)
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
 		}
@@ -525,6 +603,7 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 			return fail(nil, fmt.Errorf("Anthropic SSE event type is missing"))
 		}
 		if typ == "error" {
+			usage.Merge(event["usage"], true)
 			return fail(event["error"], fmt.Errorf("Anthropic upstream returned an error: %s", anthropicStreamError(event["error"])["message"]))
 		}
 		switch typ {
@@ -541,7 +620,7 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 				responseID = "resp_" + msg.ID
 			}
 			model = msg.Model
-			mergeAnthropicUsage(&usage, msg.Usage)
+			usage.Merge(msg.Usage, false)
 			if err := ensure(); err != nil {
 				return err
 			}
@@ -583,7 +662,10 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 					return err
 				}
 			default:
-				return fail(nil, fmt.Errorf("Anthropic content block type %q is unsupported", block.Type))
+				if ignoredBlocks == nil {
+					ignoredBlocks = make(map[int]bool)
+				}
+				ignoredBlocks[idx] = true
 			}
 		case "content_block_delta":
 			var delta struct {
@@ -600,6 +682,9 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 				return err
 			}
 			idx := rawIndex(event)
+			if ignoredBlocks[idx] {
+				continue
+			}
 			switch delta.Type {
 			case "text_delta":
 				if err := write("response.output_text.delta", map[string]interface{}{"type": "response.output_text.delta", "delta": delta.Text}); err != nil {
@@ -625,18 +710,21 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 					return fail(nil, fmt.Errorf("Anthropic signature delta references an unknown block"))
 				}
 				reasoning.appendSignature(idx, delta.Signature)
-			default:
-				return fail(nil, fmt.Errorf("Anthropic content delta type %q is unsupported", delta.Type))
 			}
 		case "content_block_stop":
 			if err := ensure(); err != nil {
 				return err
 			}
-			if err := reasoning.finish(write, rawIndex(event)); err != nil {
+			idx := rawIndex(event)
+			delete(ignoredBlocks, idx)
+			if toolArguments[idx] != nil {
+				closedTools[idx] = true
+			}
+			if err := reasoning.finish(write, idx); err != nil {
 				return err
 			}
 		case "message_delta":
-			mergeAnthropicUsage(&usage, event["usage"])
+			usage.Merge(event["usage"], false)
 			var delta struct {
 				StopReason string `json:"stop_reason"`
 			}
@@ -666,49 +754,113 @@ func copyAnthropicStreamAsResponses(writer io.Writer, source io.Reader) error {
 				if builder := toolArguments[idx]; builder != nil {
 					arguments = builder.String()
 				}
-				if err := write("response.output_item.done", map[string]interface{}{"type": "response.output_item.done", "item": map[string]interface{}{"type": "function_call", "id": toolIDs[idx], "call_id": toolIDs[idx], "name": toolNames[idx], "arguments": arguments, "status": "completed"}}); err != nil {
+				status := "completed"
+				if stopReason == "max_tokens" && (!closedTools[idx] || (arguments != "" && !json.Valid([]byte(arguments)))) {
+					status = "incomplete"
+				}
+				if err := write("response.output_item.done", map[string]interface{}{"type": "response.output_item.done", "item": map[string]interface{}{"type": "function_call", "id": toolIDs[idx], "call_id": toolIDs[idx], "name": toolNames[idx], "arguments": arguments, "status": status}}); err != nil {
 					return err
 				}
 			}
 			terminal = true
+			eventType := "response.completed"
 			status := "completed"
+			response := map[string]interface{}{"id": responseID, "object": "response", "model": model}
 			if stopReason == "max_tokens" {
+				eventType = "response.incomplete"
 				status = "incomplete"
+				response["incomplete_details"] = map[string]string{"reason": "max_output_tokens"}
 			}
-			if err := write("response.completed", map[string]interface{}{"type": "response.completed", "response": map[string]interface{}{"id": responseID, "object": "response", "status": status, "model": model, "usage": anthropicResponsesUsage(usage)}}); err != nil {
+			response["status"], response["usage"] = status, anthropicResponsesUsage(usage, status)
+			if err := write(eventType, map[string]interface{}{"type": eventType, "response": response}); err != nil {
 				return err
 			}
-		default:
-			return fail(nil, fmt.Errorf("Anthropic SSE event type %q is unsupported", typ))
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
 	if !terminal {
-		return fmt.Errorf("Anthropic stream ended without message_stop")
+		return fail(nil, fmt.Errorf("Anthropic stream ended without message_stop"))
 	}
 	return nil
 }
+
+func splitAnthropicSSELines() bufio.SplitFunc {
+	afterCR := false
+	return func(data []byte, atEOF bool) (int, []byte, error) {
+		start := 0
+		if afterCR && len(data) > 0 {
+			afterCR = false
+			if data[0] == '\n' {
+				// At EOF the scanner stops on a nil token even if more data is buffered.
+				start = 1
+			}
+		}
+		if end := bytes.IndexAny(data[start:], "\r\n"); end >= 0 {
+			end += start
+			afterCR = data[end] == '\r'
+			return end + 1, data[start:end], nil
+		}
+		if atEOF && len(data) > start {
+			return len(data), data[start:], nil
+		}
+		return start, nil, nil
+	}
+}
+
+func readAnthropicSSEData(scanner *bufio.Scanner) (string, error) {
+	var payload strings.Builder
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			if data := strings.TrimSpace(payload.String()); data != "" {
+				return data, nil
+			}
+			payload.Reset()
+			continue
+		}
+		field, value, hasValue := strings.Cut(line, ":")
+		switch field {
+		case "", "event", "id", "retry":
+			continue
+		case "data":
+			if hasValue {
+				if payload.Len()+len(value)+1 > localCompatBodyLimit {
+					return "", fmt.Errorf("Anthropic stream SSE event too large")
+				}
+				payload.WriteString(strings.TrimPrefix(value, " "))
+				payload.WriteByte('\n')
+				continue
+			}
+		default:
+			if strings.IndexFunc(field, func(r rune) bool {
+				return !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_' || r == '.')
+			}) < 0 {
+				continue
+			}
+		}
+		return "", fmt.Errorf("Anthropic stream contains unsupported SSE line")
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	if data := strings.TrimSpace(payload.String()); data != "" {
+		return data, nil
+	}
+	return "", io.EOF
+}
+
 func rawIndex(event map[string]json.RawMessage) int {
 	var index int
 	_ = json.Unmarshal(event["index"], &index)
 	return index
 }
-func mergeAnthropicUsage(dst *localCompatUsage, raw json.RawMessage) {
-	var u struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-		CacheRead    int `json:"cache_read_input_tokens"`
-		CacheWrite   int `json:"cache_creation_input_tokens"`
+
+func anthropicUsageCount(count *int) int {
+	if count == nil {
+		return 0
 	}
-	if json.Unmarshal(raw, &u) == nil {
-		dst.InputTokens = maxInt(dst.InputTokens, u.InputTokens)
-		dst.OutputTokens = maxInt(dst.OutputTokens, u.OutputTokens)
-		dst.CacheReadTokens = maxInt(dst.CacheReadTokens, u.CacheRead)
-		dst.CacheWriteTokens = maxInt(dst.CacheWriteTokens, u.CacheWrite)
-	}
+	return *count
 }
+
 func convertAnthropicJSONResponse(source io.Reader) ([]byte, error) {
 	payload, err := io.ReadAll(io.LimitReader(source, localCompatBodyLimit+1))
 	if err != nil {
@@ -730,13 +882,8 @@ func convertAnthropicJSONResponse(source io.Reader) ([]byte, error) {
 			Signature string      `json:"signature"`
 			Data      string      `json:"data"`
 		} `json:"content"`
-		StopReason string `json:"stop_reason"`
-		Usage      struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-			CacheRead    int `json:"cache_read_input_tokens"`
-			CacheWrite   int `json:"cache_creation_input_tokens"`
-		} `json:"usage"`
+		StopReason string                   `json:"stop_reason"`
+		Usage      converter.AnthropicUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &message); err != nil {
 		return nil, fmt.Errorf("parse Anthropic response: %w", err)
@@ -766,6 +913,6 @@ func convertAnthropicJSONResponse(source io.Reader) ([]byte, error) {
 	if message.StopReason == "max_tokens" {
 		status = "incomplete"
 	}
-	result := map[string]interface{}{"id": "resp_" + message.ID, "object": "response", "status": status, "model": message.Model, "output": output, "output_text": text.String(), "usage": anthropicResponsesUsage(localCompatUsage{InputTokens: message.Usage.InputTokens, OutputTokens: message.Usage.OutputTokens, CacheReadTokens: message.Usage.CacheRead, CacheWriteTokens: message.Usage.CacheWrite})}
+	result := map[string]interface{}{"id": "resp_" + message.ID, "object": "response", "status": status, "model": message.Model, "output": output, "output_text": text.String(), "usage": anthropicResponsesUsage(message.Usage, status)}
 	return json.Marshal(result)
 }

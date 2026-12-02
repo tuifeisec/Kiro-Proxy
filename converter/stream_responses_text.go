@@ -1,6 +1,7 @@
 package converter
 
 import (
+	"fmt"
 	"log"
 
 	json "github.com/goccy/go-json"
@@ -11,7 +12,7 @@ import (
 // decodeEvent 解码已知事件；失败时按流错误终止，避免内容或终态被静默丢弃。
 func (c *ResponsesStreamConverter) decodeEvent(data string, v interface{}) bool {
 	if err := json.Unmarshal([]byte(data), v); err != nil {
-		c.failUnparseable(data, err)
+		c.failUnparseable(data)
 		return false
 	}
 	return true
@@ -19,8 +20,8 @@ func (c *ResponsesStreamConverter) decodeEvent(data string, v interface{}) bool 
 
 // failUnparseable 让容错后仍无法解析的事件终止流，错误经 ExceptionFrame 与 Error() 传给 Kiro 和请求详情。
 // process 在任何终态后都会停止读取，因此这里只会在 Pending 时被调用。
-func (c *ResponsesStreamConverter) failUnparseable(data string, err error) {
-	detail := streamDecodeFailureMessage("Responses", data, err)
+func (c *ResponsesStreamConverter) failUnparseable(data string) {
+	detail := fmt.Sprintf("无法解析上游 Responses 流事件 (%d 字节)", len(data))
 	c.mu.Lock()
 	if c.outcome == StreamOutcomePending {
 		c.outcome = StreamOutcomeUpstreamProtocolFailure
@@ -28,6 +29,41 @@ func (c *ResponsesStreamConverter) failUnparseable(data string, err error) {
 	}
 	c.mu.Unlock()
 	log.Printf("[stream_responses] %s", detail)
+}
+
+func responsesStreamFailureDetail(eventType, data string) string {
+	type upstreamError struct {
+		Code string `json:"code"`
+		Type string `json:"type"`
+	}
+	var event struct {
+		upstreamError
+		Error    *upstreamError `json:"error"`
+		Response struct {
+			Error *upstreamError `json:"error"`
+		} `json:"response"`
+	}
+	detail := "上游返回 Responses 流错误 (event=" + eventType
+	if json.Unmarshal([]byte(data), &event) == nil {
+		failure := &event.upstreamError
+		if event.Error != nil {
+			failure = event.Error
+		} else if event.Response.Error != nil {
+			failure = event.Response.Error
+		}
+		// 错误正文和任意厂商诊断值可能包含提示词或凭证。
+		switch failure.Type {
+		case "invalid_request_error", "server_error", "rate_limit_error", "authentication_error", "permission_error", "not_found_error", "overloaded_error", "api_error":
+			detail += ", type=" + failure.Type
+		}
+		switch failure.Code {
+		case "unsupported_parameter", "invalid_parameter", "invalid_request", "invalid_request_error", "model_not_found",
+			"context_length_exceeded", "rate_limit_exceeded", "insufficient_quota", "server_error", "internal_error",
+			"invalid_api_key", "unsupported_value", "unsupported_model", "content_policy_violation", "upstream_stream_interrupted":
+			detail += ", code=" + failure.Code
+		}
+	}
+	return detail + ")"
 }
 
 // flushThinkSplit 在消息项结束、工具调用开始或流完成时交还 <think> 拆分的缓冲。

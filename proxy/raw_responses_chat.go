@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,12 +29,7 @@ func rawResponsesUpstreamURL(model *store.Model) (endpoint string, chat bool, er
 		return "", false, fmt.Errorf("raw Responses upstream requires provider=openai or provider=anthropic")
 	}
 
-	baseURL := strings.TrimSpace(model.BaseURL)
-	configuredEndpoint := strings.TrimSpace(model.Endpoint)
-	endpoint = buildUpstreamURL(strings.TrimRight(baseURL, "/"), configuredEndpoint)
-	if model.DisableAutoSuffix {
-		endpoint = baseURL
-	}
+	endpoint = configuredModelUpstreamURL(model)
 	parsed, parseErr := url.Parse(endpoint)
 	if parseErr != nil {
 		return "", false, fmt.Errorf("invalid raw Responses endpoint")
@@ -41,17 +37,17 @@ func rawResponsesUpstreamURL(model *store.Model) (endpoint string, chat bool, er
 	if parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return "", false, fmt.Errorf("raw Responses endpoint must be an absolute HTTP URL")
 	}
-	configuredPath := strings.TrimRight(parsed.Path, "/")
 	if provider == "anthropic" {
-		if !strings.HasSuffix(configuredPath, "/messages") {
+		if !strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/messages") {
 			return "", false, fmt.Errorf("raw Responses Anthropic endpoint must end in /messages")
 		}
 		return endpoint, false, nil
 	}
-	switch {
-	case strings.HasSuffix(configuredPath, "/responses"):
+	protocol, _ := openAIEndpointSuffix(parsed.EscapedPath())
+	switch protocol {
+	case contentMetricProtocolResponses:
 		return endpoint, false, nil
-	case strings.HasSuffix(configuredPath, "/chat/completions"):
+	case contentMetricProtocolChat:
 		return endpoint, true, nil
 	default:
 		return "", false, fmt.Errorf("raw Responses endpoint must end in /responses or /chat/completions")
@@ -198,6 +194,9 @@ func adaptRawChatResponse(ctx context.Context, resp *http.Response) (*http.Respo
 		}
 		resp.Body = newRawChatResponsesLazyBody(ctx, resp.Body, func(ctx context.Context, source io.ReadCloser, writer *io.PipeWriter) error {
 			_, _, _, err := copyChatStreamAsResponsesWithState(ctx, rawChatResponsesPipeWriter{writer: writer}, source)
+			if errors.Is(err, errChatResponsesIncomplete) {
+				return nil // The emitted terminal event carries the failure and usage.
+			}
 			return err
 		})
 		resp.Header = adaptedRawChatResponseHeaders(resp.Header, true)
@@ -208,7 +207,7 @@ func adaptRawChatResponse(ctx context.Context, resp *http.Response) (*http.Respo
 		resp.Body = newRawChatResponsesLazyBody(ctx, resp.Body, func(_ context.Context, source io.ReadCloser, writer *io.PipeWriter) error {
 			var original bytes.Buffer
 			payload, _, err := readAndConvertChatResponse(io.TeeReader(source, &original))
-			if err != nil {
+			if err != nil && !errors.Is(err, errChatResponsesIncomplete) {
 				return fmt.Errorf("convert raw Chat response: %w", err)
 			}
 			if err := validateRawChatJSONResponse(original.Bytes()); err != nil {

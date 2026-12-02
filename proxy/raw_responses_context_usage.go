@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"kiro-proxy/converter"
 	"kiro-proxy/store"
 
 	json "github.com/goccy/go-json"
@@ -61,6 +62,7 @@ type rawResponsesContextUsageBody struct {
 	passthrough bool
 	sseLineTail bool
 	sseMaybeLF  bool
+	sseEvent    string
 }
 
 func (b *rawResponsesContextUsageBody) Read(p []byte) (int, error) {
@@ -81,7 +83,7 @@ func (b *rawResponsesContextUsageBody) Read(p []byte) (int, error) {
 				if len(b.pending) > localCompatBodyLimit {
 					b.passthrough = true
 				} else {
-					b.pending = withKiroContextUsage(b.pending, false, b.window)
+					b.pending = withKiroContextUsage(b.pending, false, "", b.window)
 					b.readErr = io.EOF
 				}
 			}
@@ -96,15 +98,15 @@ func (b *rawResponsesContextUsageBody) Read(p []byte) (int, error) {
 }
 
 func (b *rawResponsesContextUsageBody) readSSE() ([]byte, error) {
-	wire, payload, err := b.readSSEData()
+	wire, payload, event, err := b.readSSEData()
 	b.observe(wire)
 	if len(payload) == 0 {
 		return wire, err
 	}
-	if !kiroContextUsageNeedsJSON(payload) {
+	if event != "response.completed" && event != "response.incomplete" && !kiroContextUsageNeedsJSON(payload) {
 		return wire, err
 	}
-	updated := withKiroContextUsage(payload, true, b.window)
+	updated := withKiroContextUsage(payload, true, event, b.window)
 	if bytes.Equal(updated, payload) {
 		return wire, err
 	}
@@ -117,39 +119,72 @@ func kiroContextUsageNeedsJSON(payload []byte) bool {
 	}
 	return bytes.Contains(payload, []byte("response.completed")) ||
 		bytes.Contains(payload, []byte("response.incomplete")) ||
-		bytes.Contains(payload, []byte("response.failed"))
+		bytes.Contains(payload, []byte("response.failed")) ||
+		bytes.Contains(payload, []byte(`"completed"`))
 }
 
-func (b *rawResponsesContextUsageBody) readSSEData() (wire, payload []byte, err error) {
+func (b *rawResponsesContextUsageBody) readSSEData() (wire, payload []byte, event string, err error) {
 	wire, skip, err := b.readSSELine(localCompatBodyLimit)
 	if skip || (err != nil && err != io.EOF) {
-		return wire, nil, err
+		return wire, nil, "", err
 	}
+	if len(bytes.TrimRight(wire, "\r\n")) == 0 {
+		b.sseEvent = ""
+		return wire, nil, "", err
+	}
+	if value, found := bytes.CutPrefix(wire, []byte("event:")); found {
+		b.sseEvent = strings.TrimSpace(string(value))
+		return wire, nil, "", err
+	}
+	event = b.sseEvent
 	payload, _ = sseDataValue(wire)
 	if len(payload) == 0 || payload[0] != '{' {
-		return wire, nil, err
+		return wire, nil, event, err
 	}
-	if err == io.EOF || json.Valid(payload) {
-		return wire, payload, err
+	if err == io.EOF || (json.Valid(payload) && !kiroContextUsageSSETerminal(payload, event)) {
+		return wire, payload, event, err
 	}
+	// Only buffer a whole event for a possible rewrite or multiline JSON.
 	payload = append([]byte(nil), payload...)
 	for len(wire) < localCompatBodyLimit {
 		line, fragment, readErr := b.readSSELine(localCompatBodyLimit - len(wire))
 		wire = append(wire, line...)
-		if readErr != nil || (fragment && !bytes.Equal(line, []byte("\n"))) {
-			return wire, nil, readErr
+		if (readErr != nil && readErr != io.EOF) || (fragment && !bytes.Equal(line, []byte("\n"))) {
+			return wire, nil, event, readErr
 		}
 		if fragment {
 			continue // a CRLF split across source reads
 		}
 		if len(bytes.TrimRight(line, "\r\n")) == 0 {
-			return wire, payload, nil
+			b.sseEvent = ""
+			return wire, payload, event, readErr
 		}
 		if value, start := sseDataValue(line); start >= 0 {
 			payload = append(append(payload, '\n'), value...)
+		} else if value, found := bytes.CutPrefix(line, []byte("event:")); found {
+			event = strings.TrimSpace(string(value))
+			b.sseEvent = event
+		}
+		if readErr == io.EOF {
+			return wire, payload, event, readErr
 		}
 	}
-	return wire, nil, nil
+	return wire, nil, event, nil
+}
+
+func kiroContextUsageSSETerminal(payload []byte, event string) bool {
+	if event == "response.completed" || event == "response.incomplete" {
+		return true
+	}
+	if !kiroContextUsageNeedsJSON(payload) {
+		return false
+	}
+	var fields converter.ResponsesEventFields
+	if json.Unmarshal(payload, &fields) != nil {
+		return false
+	}
+	state := fields.Terminal(event)
+	return state.Outcome == converter.StreamOutcomeCompleted || state.InvalidCompletion || state.EventType == "response.incomplete"
 }
 
 func replaceSSEData(wire, updated []byte) []byte {
@@ -227,36 +262,47 @@ func (b *rawResponsesContextUsageBody) readSSELine(limit int) ([]byte, bool, err
 	return line, true, nil
 }
 
-func withKiroContextUsage(payload []byte, streaming bool, window int) []byte {
+func withKiroContextUsage(payload []byte, streaming bool, headerType string, window int) []byte {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(payload, &root) != nil {
 		return payload
 	}
-	response := root
+	state := rawResponsesTerminalState(headerType, root)
+	incomplete := !streaming && contentMetricString(root, "status") == "incomplete" && state.Status == "incomplete" &&
+		(state.EventType == "" || state.EventType == "response.incomplete") && !rawJSONNonEmpty(state.Error)
 	if streaming {
-		var event string
-		response = nil
-		if json.Unmarshal(root["type"], &event) != nil || (event != "response.completed" && event != "response.incomplete") ||
-			json.Unmarshal(root["response"], &response) != nil {
+		event := contentMetricString(root, "type")
+		if event == "" {
+			event = headerType
+		}
+		incomplete = event == "response.incomplete" && state.EventType == event && state.Status != "failed" && !rawJSONNonEmpty(state.Error)
+	}
+	if state.Outcome != converter.StreamOutcomeCompleted && !incomplete {
+		return payload
+	}
+	response := root
+	nested := len(root["response"]) > 0
+	if nested {
+		response = contentMetricObject(root, "response")
+		if response == nil {
 			return payload
 		}
-	}
-	var status string
-	_ = json.Unmarshal(response["status"], &status)
-	if (!streaming && status != "completed" && status != "incomplete") || status == "failed" ||
-		rawJSONNonEmpty(response["error"]) || rawJSONNonEmpty(root["error"]) {
+	} else if streaming && incomplete {
 		return payload
+	}
+	if usage := contentMetricObject(response, "usage"); hasFiniteKiroContextUsage(usage[kiroContextUsageKey]) {
+		return payload
+	}
+	rawUsage := response["usage"]
+	if nested {
+		rawUsage = converter.ResponsesTerminalUsage(root["usage"], response["usage"])
 	}
 	var usage map[string]json.RawMessage
-	if json.Unmarshal(response["usage"], &usage) != nil || usage == nil {
+	if json.Unmarshal(rawUsage, &usage) != nil || usage == nil || hasFiniteKiroContextUsage(usage[kiroContextUsageKey]) {
 		return payload
 	}
-	if value, err := strconv.ParseFloat(string(usage[kiroContextUsageKey]), 64); err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) {
-		return payload
-	}
-	input, inputErr := strconv.ParseUint(string(usage["input_tokens"]), 10, 64)
-	output, outputErr := strconv.ParseUint(string(usage["output_tokens"]), 10, 64)
-	if inputErr != nil || outputErr != nil {
+	input, output, known := converter.ResponsesUsageInputOutput(rawUsage)
+	if !known {
 		return payload
 	}
 	percentage := math.Min((float64(input)+float64(output))*100/float64(window), 100)
@@ -266,7 +312,7 @@ func withKiroContextUsage(payload []byte, streaming bool, window int) []byte {
 		return payload
 	}
 	response["usage"] = encodedUsage
-	if streaming {
+	if nested {
 		encodedResponse, err := json.Marshal(response)
 		if err != nil {
 			return payload
@@ -278,4 +324,9 @@ func withKiroContextUsage(payload []byte, streaming bool, window int) []byte {
 		return payload
 	}
 	return updated
+}
+
+func hasFiniteKiroContextUsage(raw json.RawMessage) bool {
+	value, err := strconv.ParseFloat(string(raw), 64)
+	return err == nil && !math.IsNaN(value) && !math.IsInf(value, 0)
 }

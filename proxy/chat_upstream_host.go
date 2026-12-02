@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"strings"
-
 	"kiro-proxy/converter"
 	"kiro-proxy/store"
 )
@@ -14,9 +12,5 @@ func chatUpstreamHost(model *store.Model) string {
 	if model == nil {
 		return ""
 	}
-	upstreamURL := buildUpstreamURL(strings.TrimRight(model.BaseURL, "/"), strings.TrimSpace(model.Endpoint))
-	if model.DisableAutoSuffix {
-		upstreamURL = strings.TrimSpace(model.BaseURL)
-	}
-	return converter.UpstreamHostOf(upstreamURL)
+	return converter.UpstreamHostOf(configuredModelUpstreamURL(model))
 }

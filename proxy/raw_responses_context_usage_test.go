@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,10 +13,61 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"kiro-proxy/converter"
 )
+
+func TestKiroRawResponsesJSONFailurePreservesBytesAndUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, wire, detail string
+		readErr            error
+		closeBuffered      bool
+	}{
+		{"invalid id", `{"status":"completed","id":42,"usage":{"input_tokens":12,"output_tokens":7}}`, "invalid response.completed envelope", nil, false},
+		{"nested failure", `{"status":"completed","usage":{"input_tokens":12,"output_tokens":7},"response":{"status":"failed","usage":{"output_tokens":7},"error":{"message":"PRIVATE_JSON_FAILURE"}}}`, "status=failed", nil, false},
+		{"read error after complete failure", `{"status":"failed","usage":{"input_tokens":12,"output_tokens":7}}`, "status=failed", io.ErrUnexpectedEOF, false},
+		{"close after buffered failure", `{"status":"failed","usage":{"input_tokens":12,"output_tokens":7}}`, "status=failed", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := rawResponsesTestDB(t)
+			forward, stats := rawResponsesTestForwarder(t, db)
+			model := rawResponsesTestModel("https://fixture.invalid", "openai", "/responses")
+			model.ContextWindow = 300000
+			ctx := context.WithValue(t.Context(), kiroRawContextUsageRequestKey{}, true)
+			usage := newRequestUsageRecorder(db, time.Now(), model, "/v1/responses", "kiro-runtime-responses")
+			var outcome converter.StreamOutcome
+			resp, err := forward.finalizeRawResponses(ctx, &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: newRawResponsesScriptBody([]byte(tc.wire), tc.readErr, false),
+			}, usage, model, model.Endpoint, nil, func(got converter.StreamOutcome) { outcome = got }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body []byte
+			if tc.closeBuffered {
+				body = make([]byte, 1)
+				_, err = io.ReadFull(resp.Body, body)
+				if err != nil || string(body) != tc.wire[:1] {
+					t.Fatalf("buffered read = %q, err = %v", body, err)
+				}
+			} else {
+				body, err = io.ReadAll(resp.Body)
+				if !errors.Is(err, tc.readErr) || string(body) != tc.wire {
+					t.Errorf("JSON wire changed: body=%q err=%v", body, err)
+				}
+			}
+			_ = resp.Body.Close()
+			rows := rawResponsesUsageItems(t, db)
+			if outcome != converter.StreamOutcomeUpstreamProtocolFailure || stats.Snapshot().TotalErrors != 1 ||
+				len(rows) != 1 || rows[0].Success || rows[0].InputTokens != 12 || rows[0].OutputTokens != 7 ||
+				!strings.Contains(rows[0].ErrorMessage, tc.detail) || strings.Contains(rows[0].ErrorMessage, "PRIVATE_JSON_FAILURE") {
+				t.Fatalf("failure lost during settlement: outcome=%s usage=%+v", outcome, rows)
+			}
+		})
+	}
+}
 
 func TestKiroRawResponsesContextUsageDecodeGuard(t *testing.T) {
 	for _, tc := range []struct {
@@ -56,6 +108,38 @@ func TestKiroRawResponsesContextUsageEscapedDeltaPreservesWire(t *testing.T) {
 	}
 }
 
+func TestKiroRawResponsesContextUsageKeepsInvalidCompletedBytes(t *testing.T) {
+	for _, terminal := range []string{
+		`{"type":"response.completed","response":{"status":{},"usage":{"input_tokens":12,"output_tokens":3}}}`,
+		`{"type":"response.completed","status":"failed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":3}}}`,
+	} {
+		wire := "data: " + terminal + "\r\n\r\n"
+		body := newKiroRawContextUsage(&http.Response{Body: io.NopCloser(strings.NewReader(wire))},
+			300000, "text/event-stream", func([]byte) {})
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != wire {
+			t.Errorf("wire changed to %q, err=%v", got, err)
+		}
+	}
+}
+
+func TestKiroRawResponsesContextUsageRespectsOuterFailure(t *testing.T) {
+	const completion = `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":3}}}`
+	for _, wire := range []string{
+		"event: response.failed\r\n" + completion + "\r\n\r\n",
+		completion + "\r\nevent: response.failed\r\n\r\n",
+		"event: response.failed\rdata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\r\r",
+		"data: {\"type\":\"response.incomplete\",\"status\":\"failed\",\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n",
+	} {
+		body := newKiroRawContextUsage(&http.Response{Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire)))},
+			300000, "text/event-stream", func([]byte) {})
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != wire {
+			t.Errorf("wire changed: got %q, want %q, err=%v", got, wire, err)
+		}
+	}
+}
+
 func TestKiroRawResponsesContextUsageEscapedTerminalStillAugments(t *testing.T) {
 	const wire = "data: {\"type\":\"response\\u002ecompleted\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":285000,\"output_tokens\":0}}}\n\n"
 	body := newKiroRawContextUsage(&http.Response{
@@ -68,6 +152,145 @@ func TestKiroRawResponsesContextUsageEscapedTerminalStillAugments(t *testing.T) 
 	}
 	if !strings.Contains(string(got), `"kiro:context_usage_percentage":95`) {
 		t.Fatalf("escaped terminal was not augmented: %s", got)
+	}
+}
+
+func TestKiroRawResponsesContextUsageFlatCompletion(t *testing.T) {
+	const wire = "data: " + `{"type":"response.completed","status":"completed","usage":{"input_tokens":12,"output_tokens":10}}` + "\n\n"
+	body := newKiroRawContextUsage(&http.Response{Body: io.NopCloser(strings.NewReader(wire))},
+		1000, "text/event-stream", func([]byte) {})
+	got, err := io.ReadAll(body)
+	if err != nil || !strings.Contains(string(got), `"kiro:context_usage_percentage":2.2`) || strings.Contains(string(got), `"response":`) {
+		t.Fatalf("flat completion = %q, err=%v", got, err)
+	}
+}
+
+func TestKiroRawResponsesContextUsageStatusAndAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, event, terminal, want string
+	}{
+		{"status-only alias counters", "message", `{"status":"completed","usage":{"prompt_tokens":12,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":1}}}`, "2.2"},
+		{"cache hit and miss aliases", "response.completed", `{"type":"response.completed","status":"completed","usage":{"prompt_cache_hit_tokens":5,"prompt_cache_miss_tokens":7,"completion_tokens":10}}`, "2.2"},
+		{"explicit zero cache hits", "message", `{"status":"completed","usage":{"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":12,"completion_tokens":10}}`, "2.2"},
+		{"canonical counters win conflicting aliases", "message", `{"status":"completed","usage":{"input_tokens":12,"prompt_tokens":150,"output_tokens":10,"completion_tokens":100}}`, "2.2"},
+		{"cache miss alone is not an input total", "message", `{"status":"completed","usage":{"prompt_cache_miss_tokens":120,"completion_tokens":10}}`, ""},
+		{"explicit zero wins after progress", "message", `{"status":"completed","usage":{"prompt_tokens":0,"completion_tokens":0}}`, "0"},
+		{"missing usage", "message", `{"status":"completed"}`, ""},
+		{"null usage", "message", `{"status":"completed","usage":null}`, ""},
+		{"empty usage", "message", `{"status":"completed","usage":{}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const progress = "data: " + `{"type":"response.in_progress","usage":{"input_tokens":12,"output_tokens":8}}` + "\r\r"
+			wire := progress + "event: " + tc.event + "\rdata: " + tc.terminal + "\r\r"
+			body := newKiroRawContextUsage(&http.Response{Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire)))},
+				1000, "text/event-stream", func([]byte) {})
+			got, err := io.ReadAll(body)
+			if err != nil || !strings.HasPrefix(string(got), progress) {
+				t.Fatalf("SSE=%q err=%v", got, err)
+			}
+			if tc.want == "" {
+				if string(got) != wire {
+					t.Fatalf("unknown context usage was rewritten: %q", got)
+				}
+			} else if !strings.Contains(string(got), `"kiro:context_usage_percentage":`+tc.want) {
+				t.Fatalf("context usage not %s: %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestKiroRawResponsesContextUsageIncompleteJSONUsesTerminalAliases(t *testing.T) {
+	for _, tc := range []struct{ name, payload, want string }{
+		{"standard fields", `{"status":"incomplete","usage":{"input_tokens":12,"output_tokens":10}}`, "2.2"},
+		{"conflicting aliases", `{"status":"incomplete","usage":{"input_tokens":12,"prompt_tokens":150,"output_tokens":10,"completion_tokens":100}}`, "2.2"},
+		{"nested usage fallback", `{"status":"incomplete","usage":{"prompt_tokens":12,"completion_tokens":10},"response":{"status":"incomplete","usage":null}}`, "2.2"},
+		{"explicit failure wins", `{"type":"response.failed","status":"incomplete","usage":{"input_tokens":12,"output_tokens":10}}`, ""},
+		{"nested error wins", `{"status":"incomplete","usage":{"input_tokens":12,"output_tokens":10},"response":{"error":{"code":"server_error"}}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var observed strings.Builder
+			body := newKiroRawContextUsage(&http.Response{Body: io.NopCloser(strings.NewReader(tc.payload))}, 1000,
+				"application/json", func(raw []byte) { _, _ = observed.Write(raw) })
+			got, err := io.ReadAll(body)
+			if err != nil || observed.String() != tc.payload {
+				t.Fatalf("original JSON observation changed: %q, err=%v", observed.String(), err)
+			}
+			if tc.want == "" {
+				if string(got) != tc.payload {
+					t.Fatalf("failed JSON was rewritten: %q", got)
+				}
+				return
+			}
+			if !strings.Contains(string(got), `"kiro:context_usage_percentage":`+tc.want) ||
+				!strings.Contains(string(got), `"status":"incomplete"`) {
+				t.Fatalf("incomplete JSON = %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestKiroRawResponsesContextUsageUsesSelectedTerminalUsage(t *testing.T) {
+	const top = `"usage":{"input_tokens":12,"output_tokens":10}`
+	for _, tc := range []struct {
+		name, eol, event, nested, want string
+		large, multiline               bool
+	}{
+		{"ordinary CR", "\r", "response.completed", `"usage":null`, "2.2", false, false},
+		{"large LF", "\n", "response.completed", `"usage":{}`, "2.2", true, false},
+		{"large multiline CRLF", "\r\n", "response.completed", `"usage":null`, "2.2", true, true},
+		{"nested zero wins", "\r\n", "response.completed", `"usage":{"input_tokens":0,"output_tokens":0}`, "0", false, false},
+		{"missing output", "\n", "response.completed", `"usage":{"input_tokens":1}`, "", false, false},
+		{"outer failure", "\r\n", "response.failed", `"usage":{}`, "", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := ": keepalive" + tc.eol + "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}" + tc.eol + tc.eol
+			suffix := tc.eol + tc.eol + "data: [DONE]" + tc.eol + tc.eol
+			padding := ""
+			if tc.large {
+				padding = `"vendor":"` + strings.Repeat("x", contentMetricMaxDataBytes) + `",`
+			}
+			separator := ""
+			if tc.multiline {
+				separator = tc.eol + "data: "
+			}
+			header := "event: " + tc.event + tc.eol
+			wire := prefix + header + `data: {"type":"response.completed",` + top + "," + separator +
+				`"response":{"id":"resp_done",` + padding + tc.nested + "}}" + suffix
+			var observed strings.Builder
+			body := newKiroRawContextUsage(&http.Response{Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire)))},
+				1000, "text/event-stream", func(raw []byte) { _, _ = observed.Write(raw) })
+			got, err := io.ReadAll(body)
+			if err != nil || observed.String() != wire {
+				t.Fatalf("original stream observation changed: bytes=%d err=%v", observed.Len(), err)
+			}
+			if tc.want == "" {
+				if string(got) != wire {
+					t.Fatalf("unchanged event was rewritten: %s", tc.name)
+				}
+				return
+			}
+			if !strings.HasPrefix(string(got), prefix+header) || !strings.HasSuffix(string(got), suffix) {
+				t.Fatalf("bytes outside terminal data changed: %s", tc.name)
+			}
+			var selected struct {
+				Usage    json.RawMessage `json:"usage"`
+				Response struct {
+					Usage map[string]json.RawMessage `json:"usage"`
+				} `json:"response"`
+			}
+			var sse localCompatSSE
+			sse.feed(got, func(event string, data []byte) {
+				if event == tc.event {
+					if err := json.Unmarshal(data, &selected); err != nil {
+						t.Fatalf("decode terminal: %v", err)
+					}
+				}
+			})
+			if value := string(selected.Response.Usage[kiroContextUsageKey]); value != tc.want ||
+				string(selected.Usage) != `{"input_tokens":12,"output_tokens":10}` {
+				t.Errorf("context usage = %q, want %q, root usage = %s", value, tc.want, selected.Usage)
+			}
+		})
 	}
 }
 

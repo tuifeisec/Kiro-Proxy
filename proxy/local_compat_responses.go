@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"kiro-proxy/converter"
@@ -26,7 +27,7 @@ func responsesNeedsChatFallback(m *store.Model) bool {
 	// OpenAI exposes both native endpoints. The configured endpoint is used as
 	// the base route and localCompatUpstreamURL derives the sibling path, so
 	// native OpenAI Responses requests should stay in the Responses protocol.
-	return m != nil && m.Provider != "openai" && strings.Contains(strings.ToLower(m.Endpoint), "/chat/completions")
+	return m != nil && m.Provider != "openai" && modelUpstreamProtocol(m) == contentMetricProtocolChat
 }
 
 type fallbackResponseState struct {
@@ -334,7 +335,8 @@ func responsesInputToChatMessages(raw json.RawMessage) ([]map[string]interface{}
 			}
 			if len(messages) > 0 {
 				last := messages[len(messages)-1]
-				if calls, ok := last["tool_calls"].([]interface{}); last["role"] == "assistant" && ok {
+				if last["role"] == "assistant" {
+					calls, _ := last["tool_calls"].([]interface{})
 					last["tool_calls"] = append(calls, call)
 					takePendingReasoning(last)
 					continue
@@ -519,7 +521,7 @@ func convertChatCompletionToResponses(body []byte) ([]byte, localCompatUsage, er
 		return nil, localCompatUsage{}, fmt.Errorf("invalid Chat Completions response: %w", err)
 	}
 	usage := localCompatUsage{}
-	mergeUsageObject(&usage, chat.Usage)
+	usage.MergeJSON(chat.Usage)
 	responseID := chat.ID
 	if responseID == "" {
 		responseID = "chat-fallback"
@@ -551,13 +553,22 @@ func convertChatCompletionToResponses(body []byte) ([]byte, localCompatUsage, er
 	response := map[string]interface{}{
 		"id": responseID, "object": "response", "created_at": chat.Created,
 		"status": status, "model": chat.Model, "output": output,
-		"output_text": responseOutputText(output), "usage": responsesUsage(usage),
+		"output_text": responseOutputText(output), "usage": responsesUsage(usage, status),
 	}
 	if incompleteReason != "" {
 		response["incomplete_details"] = map[string]string{"reason": incompleteReason}
 	}
 	result, err := json.Marshal(response)
+	if err == nil && incompleteReason != "" {
+		err = chatResponsesIncompleteError(incompleteReason)
+	}
 	return result, usage, err
+}
+
+var errChatResponsesIncomplete = errors.New("Chat fallback response incomplete")
+
+func chatResponsesIncompleteError(reason string) error {
+	return fmt.Errorf("%w: %w (%s)", errLocalCompatStreamProtocol, errChatResponsesIncomplete, reason)
 }
 
 func chatResponsesCompletionStatus(finishReason string) (status, incompleteReason string) {
@@ -604,11 +615,18 @@ func responseOutputText(output []interface{}) string {
 	return ""
 }
 
-func responsesUsage(usage localCompatUsage) map[string]interface{} {
+func responsesUsage(usage localCompatUsage, status string) map[string]interface{} {
+	if status != "completed" && usage == (localCompatUsage{}) {
+		return nil
+	}
+	details := map[string]int{"cached_tokens": usage.CacheReadTokens}
+	if usage.CacheWriteTokens > 0 {
+		details["cache_write_tokens"] = usage.CacheWriteTokens
+	}
 	return map[string]interface{}{
 		"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens,
 		"total_tokens":         usage.InputTokens + usage.OutputTokens,
-		"input_tokens_details": map[string]int{"cached_tokens": usage.CacheReadTokens},
+		"input_tokens_details": details,
 	}
 }
 
@@ -617,24 +635,33 @@ func copyChatStreamAsResponses(w http.ResponseWriter, body io.Reader) (localComp
 	return usage, err
 }
 
-func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWriter, body io.Reader) (localCompatUsage, string, map[string]interface{}, error) {
+func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWriter, body io.Reader) (usage localCompatUsage, responseID string, assistant map[string]interface{}, resultErr error) {
 	flusher, _ := w.(http.Flusher)
 	writer := bufio.NewWriter(w)
-	responseID := "resp_chat_fallback"
+	responseID = "resp_chat_fallback"
 	model := ""
 	var text strings.Builder
-	usage := localCompatUsage{}
 	createdSent := false
 	terminalSeen := false
 	choiceSeen := false
 	finishReason := ""
+	var incompleteErr error
+	defer func() {
+		if incompleteErr != nil {
+			resultErr = incompleteErr
+		}
+	}()
 	type streamTool struct {
+		Index     int
+		IndexSeen bool
 		ID        string
 		Name      string
 		Arguments strings.Builder
+		Started   bool
 	}
-	tools := make(map[int]*streamTool)
-	firstToolIndex, firstToolSeen := 0, false
+	var tools []*streamTool
+	toolsByIndex := make(map[int]*streamTool)
+	toolsByID := make(map[string]*streamTool)
 	reasoning := chatStreamReasoning{responseID: func() string { return responseID }}
 	writeEvent := func(event string, value interface{}) error {
 		payload, err := json.Marshal(value)
@@ -651,6 +678,24 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 			flusher.Flush()
 		}
 		return nil
+	}
+	writeToolStart := func(tool *streamTool) error {
+		tool.Started = true
+		return writeEvent("response.output_item.added", map[string]interface{}{
+			"type": "response.output_item.added", "item": map[string]interface{}{
+				"type": "function_call", "id": tool.ID, "call_id": tool.ID,
+				"name": tool.Name, "arguments": "", "status": "in_progress",
+			},
+		})
+	}
+	writeToolDelta := func(tool *streamTool, delta string) error {
+		if delta == "" {
+			return nil
+		}
+		return writeEvent("response.function_call_arguments.delta", map[string]interface{}{
+			"type": "response.function_call_arguments.delta", "item_id": tool.ID,
+			"call_id": tool.ID, "delta": delta,
+		})
 	}
 	ensureCreated := func() error {
 		if createdSent {
@@ -683,7 +728,7 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 					chatReasoningDelta
 					Content   json.RawMessage `json:"content"`
 					ToolCalls []struct {
-						Index    int    `json:"index"`
+						Index    *int   `json:"index"`
 						ID       string `json:"id"`
 						Function struct {
 							Name      string `json:"name"`
@@ -706,12 +751,19 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 				return usage, responseID, nil, err
 			}
 			err := fmt.Errorf("%w: 无法解析上游 Chat 流事件: %v", errLocalCompatStreamProtocol, decodeErr)
-			if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err)); writeErr != nil {
+			if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err, usage)); writeErr != nil {
 				return usage, responseID, nil, writeErr
 			}
 			return usage, responseID, nil, err
 		}
 		mergeLocalCompatUsage(&usage, localCompatChat, []byte(data))
+		if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" && incompleteErr == nil {
+			terminalSeen = true
+			finishReason = chunk.Choices[0].FinishReason
+			if _, reason := chatResponsesCompletionStatus(finishReason); reason != "" {
+				incompleteErr = chatResponsesIncompleteError(reason)
+			}
+		}
 		if chunk.ID != "" {
 			responseID = "resp_" + strings.TrimPrefix(chunk.ID, "resp_")
 		}
@@ -723,13 +775,14 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 		}
 		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
 			err := fmt.Errorf("%w: chat stream reported failure", errLocalCompatStreamProtocol)
-			if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err)); writeErr != nil {
+			if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err, usage)); writeErr != nil {
 				return usage, responseID, nil, writeErr
 			}
 			return usage, responseID, nil, err
 		}
 		if len(chunk.Choices) > 0 {
 			if field, delta := chunk.Choices[0].Delta.reasoning(); delta != "" {
+				choiceSeen = true
 				if err := reasoning.append(writeEvent, field, delta); err != nil {
 					return usage, responseID, nil, err
 				}
@@ -747,49 +800,90 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 		}
 		if len(chunk.Choices) > 0 {
 			choiceSeen = choiceSeen || chunk.Choices[0].FinishReason != "" || content != "" || len(chunk.Choices[0].Delta.ToolCalls) > 0
-			if chunk.Choices[0].FinishReason != "" {
-				terminalSeen = true
-				finishReason = chunk.Choices[0].FinishReason
-			}
 			if len(chunk.Choices[0].Delta.ToolCalls) > 0 {
 				if err := reasoning.close(writeEvent); err != nil {
 					return usage, responseID, nil, err
 				}
 			}
 			for _, call := range chunk.Choices[0].Delta.ToolCalls {
-				tool := tools[call.Index]
-				if tool == nil {
-					id := call.ID
-					if id == "" {
-						id = fmt.Sprintf("call_%d", call.Index)
+				index := 0
+				if call.Index != nil {
+					index = *call.Index
+				}
+				indexed, indexKnown := toolsByIndex[index]
+				if call.Index == nil {
+					indexed, indexKnown = nil, false
+				}
+				tool := indexed
+				ambiguous := false
+				if call.ID != "" {
+					tool = toolsByID[call.ID]
+					if tool == nil && indexed != nil && indexed.ID == "" &&
+						(call.Function.Name == "" || indexed.Name == "" || call.Function.Name == indexed.Name) {
+						tool = indexed
 					}
-					tool = &streamTool{ID: id, Name: call.Function.Name}
-					tools[call.Index] = tool
-					if !firstToolSeen {
-						firstToolIndex, firstToolSeen = call.Index, true
-						if err := writeEvent("response.output_item.added", map[string]interface{}{
-							"type": "response.output_item.added", "item": map[string]interface{}{
-								"type": "function_call", "id": id, "call_id": id,
-								"name": tool.Name, "arguments": "", "status": "in_progress",
-							},
-						}); err != nil {
-							return usage, responseID, nil, err
+				} else if call.Function.Name == "" && call.Index == nil && len(tools) == 1 {
+					tool = tools[0]
+				} else if (indexKnown && indexed == nil) || (call.Function.Name == "" && call.Index == nil && len(tools) > 1) {
+					ambiguous = true
+				} else if indexed != nil && call.Function.Name != "" && indexed.Name != "" && call.Function.Name != indexed.Name {
+					ambiguous = true
+				}
+				if tool == nil && !indexKnown && !ambiguous && call.ID == "" && call.Function.Name == "" {
+					// An index-only continuation can fill a unique slot that has no index yet.
+					for _, existing := range tools {
+						if existing.IndexSeen {
+							continue
 						}
+						if tool != nil {
+							ambiguous = true
+							break
+						}
+						tool = existing
 					}
+				}
+				if ambiguous {
+					err := fmt.Errorf("%w: ambiguous Chat tool identity at index %d", errLocalCompatStreamProtocol, index)
+					if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err, usage)); writeErr != nil {
+						return usage, responseID, nil, writeErr
+					}
+					return usage, responseID, nil, err
+				}
+				if tool == nil {
+					tool = &streamTool{Index: index, Name: call.Function.Name}
+					tools = append(tools, tool)
+				}
+				if call.Index != nil {
+					if indexKnown && indexed != tool {
+						toolsByIndex[index] = nil
+					} else {
+						toolsByIndex[index] = tool
+					}
+				}
+				if call.Index != nil && !tool.IndexSeen {
+					tool.Index = index
+					tool.IndexSeen = true
+				}
+				if call.ID != "" && tool.ID == "" {
+					tool.ID = call.ID
+					toolsByID[call.ID] = tool
 				}
 				if tool.Name == "" && call.Function.Name != "" {
 					tool.Name = call.Function.Name
 				}
+				// Kiro 只将增量关联到最近的 added。首个调用待 ID 确定后实时输出。
+				if tool == tools[0] && tool.ID != "" && tool.Name != "" && !tool.Started {
+					if err := writeToolStart(tool); err != nil {
+						return usage, responseID, nil, err
+					}
+					if err := writeToolDelta(tool, tool.Arguments.String()); err != nil {
+						return usage, responseID, nil, err
+					}
+				}
 				if call.Function.Arguments != "" {
 					tool.Arguments.WriteString(call.Function.Arguments)
-					// Kiro associates argument deltas with the most recent added
-					// item. Keep the first call streaming and defer other calls so
-					// interleaved Chat chunks cannot mix their arguments.
-					if call.Index == firstToolIndex {
-						if err := writeEvent("response.function_call_arguments.delta", map[string]interface{}{
-							"type": "response.function_call_arguments.delta", "item_id": tool.ID,
-							"call_id": tool.ID, "delta": call.Function.Arguments,
-						}); err != nil {
+					if tool.Started {
+						if err := writeToolDelta(tool, call.Function.Arguments); err != nil {
 							return usage, responseID, nil, err
 						}
 					}
@@ -797,10 +891,10 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	if err := scanner.Err(); err != nil && incompleteErr == nil {
 		if ctx == nil || ctx.Err() == nil {
 			_ = ensureCreated()
-			_ = writeEvent("response.failed", responsesStreamFailure(responseID, model, err))
+			_ = writeEvent("response.failed", responsesStreamFailure(responseID, model, err, usage))
 		}
 		return usage, responseID, nil, err
 	}
@@ -810,7 +904,7 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 	if !terminalSeen {
 		err := errLocalCompatStreamMissingTerminal
 		if ctx == nil || ctx.Err() == nil {
-			if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err)); writeErr != nil {
+			if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err, usage)); writeErr != nil {
 				return usage, responseID, nil, writeErr
 			}
 		}
@@ -820,34 +914,31 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 		return usage, responseID, nil, err
 	}
 	status, incompleteReason := chatResponsesCompletionStatus(finishReason)
-	toolOrder := make([]int, 0, len(tools))
-	for index := range tools {
-		if index != firstToolIndex {
-			toolOrder = append(toolOrder, index)
-		}
-	}
-	sort.Ints(toolOrder)
-	if firstToolSeen {
-		toolOrder = append([]int{firstToolIndex}, toolOrder...)
-	}
-	for _, index := range toolOrder {
-		tool := tools[index]
-		if index != firstToolIndex {
-			if err := writeEvent("response.output_item.added", map[string]interface{}{
-				"type": "response.output_item.added", "item": map[string]interface{}{
-					"type": "function_call", "id": tool.ID, "call_id": tool.ID,
-					"name": tool.Name, "arguments": "", "status": "in_progress",
-				},
-			}); err != nil {
+	if incompleteReason == "" {
+		for _, tool := range tools {
+			if tool.ID == "" {
+				err := fmt.Errorf("%w: Chat tool call at index %d ended before its call ID was known", errLocalCompatStreamProtocol, tool.Index)
+				if writeErr := writeEvent("response.failed", responsesStreamFailure(responseID, model, err, usage)); writeErr != nil {
+					return usage, responseID, nil, writeErr
+				}
 				return usage, responseID, nil, err
 			}
-			if arguments := tool.Arguments.String(); arguments != "" {
-				if err := writeEvent("response.function_call_arguments.delta", map[string]interface{}{
-					"type": "response.function_call_arguments.delta", "item_id": tool.ID,
-					"call_id": tool.ID, "delta": arguments,
-				}); err != nil {
-					return usage, responseID, nil, err
-				}
+		}
+	}
+	if len(tools) > 1 {
+		rest := tools[1:]
+		sort.SliceStable(rest, func(i, j int) bool { return rest[i].Index < rest[j].Index })
+	}
+	for _, tool := range tools {
+		if tool.ID == "" {
+			continue
+		}
+		if !tool.Started {
+			if err := writeToolStart(tool); err != nil {
+				return usage, responseID, nil, err
+			}
+			if err := writeToolDelta(tool, tool.Arguments.String()); err != nil {
+				return usage, responseID, nil, err
 			}
 		}
 		if err := writeEvent("response.output_item.done", map[string]interface{}{
@@ -859,10 +950,12 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 			return usage, responseID, nil, err
 		}
 	}
-	assistant := map[string]interface{}{"role": "assistant", "content": text.String()}
+	assistant = map[string]interface{}{"role": "assistant", "content": text.String()}
 	toolCalls := make([]interface{}, 0, len(tools))
-	for _, index := range toolOrder {
-		tool := tools[index]
+	for _, tool := range tools {
+		if tool.ID == "" {
+			continue
+		}
 		toolCalls = append(toolCalls, map[string]interface{}{
 			"id": tool.ID, "type": "function", "function": map[string]string{
 				"name": tool.Name, "arguments": tool.Arguments.String(),
@@ -874,7 +967,7 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 	}
 	response := map[string]interface{}{
 		"id": responseID, "object": "response", "status": status, "model": model,
-		"output_text": text.String(), "usage": responsesUsage(usage),
+		"output_text": text.String(), "usage": responsesUsage(usage, status),
 	}
 	if incompleteReason != "" {
 		response["incomplete_details"] = map[string]string{"reason": incompleteReason}
@@ -885,15 +978,19 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 	}); err != nil {
 		return usage, responseID, nil, err
 	}
+	if incompleteErr != nil {
+		return usage, responseID, nil, incompleteErr
+	}
 	return usage, responseID, assistant, nil
 }
 
-func responsesStreamFailure(responseID, model string, cause error) map[string]interface{} {
+func responsesStreamFailure(responseID, model string, cause error, usage localCompatUsage) map[string]interface{} {
 	return map[string]interface{}{
 		"type": "response.failed",
 		"response": map[string]interface{}{
 			"id": responseID, "object": "response", "status": "failed", "model": model,
 			"error": map[string]string{"code": "upstream_stream_interrupted", "message": cause.Error()},
+			"usage": responsesUsage(usage, "failed"),
 		},
 	}
 }

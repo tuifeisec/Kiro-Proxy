@@ -27,7 +27,7 @@ func useResponsesAPI(pre *Preflight, m *store.Model) bool {
 	if pre.Conv.IsClassifier {
 		return false
 	}
-	return strings.Contains(m.Endpoint, "/responses")
+	return modelUsesResponsesPath(m)
 }
 
 // 与请求转换共用同一协议判定，避免自定义 URL 或 classifier 改写误导响应观测。
@@ -49,7 +49,7 @@ func upstreamContentProtocolForCandidate(pre *Preflight, model *store.Model, for
 		}
 		return contentMetricProtocolChat
 	}
-	if strings.Contains(strings.TrimSpace(model.Endpoint), "/responses") {
+	if modelUsesResponsesPath(model) {
 		return contentMetricProtocolResponses
 	}
 	return contentMetricProtocolChat
@@ -59,7 +59,91 @@ func buildUpstreamURL(baseURL, endpoint string) string {
 	if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
 		return endpoint
 	}
-	return strings.TrimRight(baseURL, "/") + endpoint
+	if !strings.ContainsAny(baseURL, "?#") {
+		return strings.TrimRight(baseURL, "/") + endpoint
+	}
+	base, baseFragment, hasBaseFragment := strings.Cut(baseURL, "#")
+	base, baseQuery, hasBaseQuery := strings.Cut(base, "?")
+	path, fragment, hasFragment := strings.Cut(endpoint, "#")
+	path, query, hasQuery := strings.Cut(path, "?")
+	target := strings.TrimRight(base, "/") + path
+	if hasBaseQuery || hasQuery {
+		if baseQuery != "" && query != "" {
+			baseQuery += "&"
+		}
+		target += "?" + baseQuery + query
+	}
+	if hasFragment {
+		return target + "#" + fragment
+	}
+	if hasBaseFragment {
+		return target + "#" + baseFragment
+	}
+	return target
+}
+
+func configuredModelUpstreamURL(model *store.Model) string {
+	base := strings.TrimSpace(model.BaseURL)
+	if model.DisableAutoSuffix {
+		return base
+	}
+	return buildUpstreamURL(base, strings.TrimSpace(model.Endpoint))
+}
+
+func modelUpstreamProtocol(model *store.Model) contentMetricProtocol {
+	if protocol := upstreamEndpointProtocol(configuredModelUpstreamURL(model)); protocol != "" {
+		return protocol
+	}
+	// An opaque custom URL still uses the protocol declared by the configured path.
+	return upstreamEndpointProtocol(model.Endpoint)
+}
+
+func modelUsesResponsesPath(model *store.Model) bool {
+	return modelUpstreamProtocol(model) == contentMetricProtocolResponses
+}
+
+// Only literal slashes delimit segments. The escaped offset keeps unrelated
+// segments byte-for-byte intact even if the endpoint itself was escaped.
+func openAIEndpointSuffix(escapedPath string) (contentMetricProtocol, int) {
+	path := strings.TrimRight(escapedPath, "/")
+	last := strings.LastIndexByte(path, '/')
+	if last < 0 {
+		return "", 0
+	}
+	segment, _ := url.PathUnescape(path[last+1:])
+	if strings.EqualFold(segment, "responses") {
+		return contentMetricProtocolResponses, last
+	}
+	if strings.EqualFold(segment, "completions") {
+		prefix := path[:last]
+		if prev := strings.LastIndexByte(prefix, '/'); prev >= 0 {
+			parent, _ := url.PathUnescape(prefix[prev+1:])
+			if strings.EqualFold(parent, "chat") {
+				return contentMetricProtocolChat, prev
+			}
+		}
+	}
+	return "", 0
+}
+
+func replaceUpstreamPath(upstreamURL string, from contentMetricProtocol, to string) string {
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		return upstreamURL
+	}
+	escaped := parsed.EscapedPath()
+	protocol, start := openAIEndpointSuffix(escaped)
+	if protocol != from {
+		return upstreamURL
+	}
+	end := len(strings.TrimRight(escaped, "/"))
+	setUpstreamEscapedPath(parsed, escaped[:start]+to+escaped[end:])
+	return parsed.String()
+}
+
+func setUpstreamEscapedPath(parsed *url.URL, escaped string) {
+	parsed.Path, _ = url.PathUnescape(escaped)
+	parsed.RawPath = escaped
 }
 
 // resolveReasoningEffort 返回实际下发给上游的档位，供状态键、诊断日志等只需要
@@ -93,15 +177,10 @@ func convertRequest(pre *Preflight, m *store.Model) ([]byte, string, error) {
 }
 
 func convertRequestWithProtocol(pre *Preflight, m *store.Model, reasoningHistory map[string]converter.ReasoningTrace, forceChat bool) ([]byte, string, error) {
-	baseURL := strings.TrimRight(m.BaseURL, "/")
-	endpoint := strings.TrimSpace(m.Endpoint)
-	if endpoint == "" {
+	if strings.TrimSpace(m.Endpoint) == "" {
 		return nil, "", fmt.Errorf("接口端点不能为空，请在模型配置中完整填写端点路径")
 	}
-	upstreamURL := buildUpstreamURL(baseURL, endpoint)
-	if m.DisableAutoSuffix {
-		upstreamURL = strings.TrimSpace(m.BaseURL)
-	}
+	upstreamURL := configuredModelUpstreamURL(m)
 
 	if pre.Protocol != "kiro" || pre.Conv == nil {
 		return replaceModelInBody(pre.Body, m.ModelID), upstreamURL, nil
@@ -164,10 +243,9 @@ func convertRequestWithProtocol(pre *Preflight, m *store.Model, reasoningHistory
 			body = setResponsesStoreAndServiceTier(body, m.EnableContinuation, isOpenAIResponsesUpstream(m, upstreamURL), m)
 		}
 	default: // chat/completions，或 classifier 请求
-		if !m.DisableAutoSuffix && strings.Contains(endpoint, "/responses") {
+		if !m.DisableAutoSuffix && modelUsesResponsesPath(m) {
 			// 配置成 responses，但本次走 chat（classifier）：替换端点路径
-			chatEndpoint := strings.Replace(endpoint, "/responses", "/chat/completions", 1)
-			upstreamURL = baseURL + chatEndpoint
+			upstreamURL = replaceUpstreamPath(upstreamURL, contentMetricProtocolResponses, "/chat/completions")
 		}
 		body, err = convertChat()
 	}
@@ -179,19 +257,21 @@ func isOpenAIResponsesUpstream(model *store.Model, upstreamURL string) bool {
 		return false
 	}
 	parsed, err := url.Parse(upstreamURL)
-	return err == nil && strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/responses")
+	if err != nil {
+		return false
+	}
+	protocol, _ := openAIEndpointSuffix(parsed.EscapedPath())
+	return protocol == contentMetricProtocolResponses && strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/responses")
 }
 
 func responsesToChatURL(upstreamURL string) string {
 	parsed, err := url.Parse(upstreamURL)
 	if err == nil && parsed.Scheme != "" && parsed.Host != "" {
-		path := strings.TrimRight(parsed.Path, "/")
-		if strings.HasSuffix(path, "/responses") {
-			parsed.Path = strings.TrimSuffix(path, "/responses") + "/chat/completions"
-		} else {
-			parsed.Path = path + "/chat/completions"
+		path := strings.TrimRight(parsed.EscapedPath(), "/")
+		if protocol, start := openAIEndpointSuffix(path); protocol == contentMetricProtocolResponses {
+			path = path[:start]
 		}
-		parsed.RawPath = ""
+		setUpstreamEscapedPath(parsed, path+"/chat/completions")
 		return parsed.String()
 	}
 	return strings.TrimRight(upstreamURL, "/") + "/chat/completions"

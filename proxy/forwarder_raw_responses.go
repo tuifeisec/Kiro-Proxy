@@ -379,6 +379,9 @@ func (f *Forwarder) finalizeRawResponses(ctx context.Context, resp *http.Respons
 	_, chat, err := rawResponsesUpstreamURL(model)
 	if err == nil {
 		if strings.EqualFold(strings.TrimSpace(model.Provider), "anthropic") {
+			if resp.Body != nil && resp.StatusCode < http.StatusBadRequest && isSSEResponse(resp) {
+				usage.acceptRawAnthropicEventAtEOF(resp)
+			}
 			resp, err = adaptRawAnthropicResponse(ctx, resp)
 		} else if chat {
 			var adapted *http.Response
@@ -665,10 +668,8 @@ func (b *rawResponsesUsageBody) Read(p []byte) (int, error) {
 		n, err = b.ReadCloser.Read(p)
 		b.observeRaw(p[:n], false)
 	}
-	if err == io.EOF {
-		b.finishEOF()
-	} else if err != nil {
-		b.finish(err.Error())
+	if err != nil {
+		b.finish(err)
 	}
 	return n, err
 }
@@ -696,7 +697,7 @@ func (b *rawResponsesUsageBody) Close() error {
 		b.mu.Lock()
 		if !b.finalized {
 			if b.isSSE {
-				b.consumeSSEEventLocked()
+				b.finishSSELocked()
 			}
 			if b.terminal && !b.failure && (!b.rewritePending || b.terminalDelivered) {
 				b.closeAfterTerminal = true
@@ -709,7 +710,7 @@ func (b *rawResponsesUsageBody) Close() error {
 		// goproxy can close a response body after a downstream write failure and
 		// before it cancels the request context. Treat that close as a client
 		// cancellation unless a terminal event was already observed.
-		b.finish("")
+		b.finish(nil)
 	})
 	return b.closeErr
 }
@@ -788,8 +789,7 @@ func (b *rawResponsesUsageBody) consumeSSEEventLocked() {
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
 		return
 	}
-	mergeLocalCompatUsage(&b.localUsage, localCompatResponses, data)
-	terminal, failure, detail := classifyRawResponsesTerminal(eventType, data)
+	terminal, failure, detail := observeRawResponsesTerminal(eventType, data, &b.localUsage, b.failure)
 	b.terminal = b.terminal || terminal
 	if failure {
 		b.failure = true
@@ -799,44 +799,34 @@ func (b *rawResponsesUsageBody) consumeSSEEventLocked() {
 	}
 }
 
-func (b *rawResponsesUsageBody) finishEOF() {
-	errorMessage := ""
-	b.mu.Lock()
-	if b.finalized {
-		b.mu.Unlock()
-		return
+func (b *rawResponsesUsageBody) finishSSELocked() {
+	if len(b.pending) > 0 && !b.dropping {
+		b.consumeSSELineLocked(b.pending)
+		b.pending = nil
 	}
-	if b.isSSE {
-		if len(b.pending) > 0 && !b.dropping {
-			b.consumeSSELineLocked(b.pending)
-			b.pending = nil
-		}
-		b.consumeSSEEventLocked()
-		if b.failure {
-			errorMessage = b.failureInfo
-		} else if !b.terminal {
-			errorMessage = "raw Responses stream ended without a terminal event"
-		}
-	} else {
-		mergeLocalCompatUsage(&b.localUsage, localCompatResponses, b.jsonBody)
-		b.terminal, b.failure, b.failureInfo = classifyRawResponsesTerminal("", b.jsonBody)
-		if b.failure {
-			errorMessage = b.failureInfo
-		} else if b.onOutcome != nil && b.status < http.StatusBadRequest && !b.terminal {
-			// Group health requires a real terminal response, never just HTTP 200.
-			errorMessage = "raw Responses stream ended without a terminal event"
-		}
-	}
-	b.mu.Unlock()
-	b.finish(errorMessage)
+	b.consumeSSEEventLocked()
 }
 
-func (b *rawResponsesUsageBody) finish(errorMessage string) {
+func (b *rawResponsesUsageBody) finishJSONLocked() {
+	b.terminal, b.failure, b.failureInfo = observeRawResponsesTerminal("", b.jsonBody, &b.localUsage, false)
+}
+
+func (b *rawResponsesUsageBody) finish(readErr error) {
 	b.finishOnce.Do(func() {
 		b.mu.Lock()
 		b.finalized = true
 		if b.isSSE {
-			b.consumeSSEEventLocked()
+			b.finishSSELocked()
+		} else {
+			b.finishJSONLocked()
+		}
+		errorMessage := ""
+		if readErr == io.EOF {
+			if !b.terminal && (b.isSSE || b.onOutcome != nil && b.status < http.StatusBadRequest) {
+				errorMessage = "raw Responses stream ended without a terminal event"
+			}
+		} else if readErr != nil {
+			errorMessage = readErr.Error()
 		}
 		usage := b.localUsage
 		observedFailure := b.failure

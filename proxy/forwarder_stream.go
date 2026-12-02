@@ -34,8 +34,10 @@ func (f *Forwarder) wrapKiroStream(ctx context.Context, resp *http.Response, pre
 		}
 		logger.ErrorWithMeta("forwarder", fmt.Sprintf("上游错误 %d", resp.StatusCode), meta, truncate(string(body), 500))
 		// 4xx/5xx 上游错误也需要计入统计（总请求数 + 错误数）
-		f.stats.RecordRequestFull(0, 0, 0, 0, statsModelID(m), true)
-		pre.usage.finish(resp.StatusCode, localCompatUsage{}, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		usage, usageModel := pre.usage.usageForFailure(localCompatUsage{}, m)
+		credits := store.CalculateCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, usageModel)
+		f.stats.RecordRequestFullWithCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, credits, statsModelID(usageModel), true)
+		pre.usage.finish(resp.StatusCode, usage, fmt.Sprintf("HTTP %d", resp.StatusCode))
 		return buildKiroTextStreamResponse(reqFromResponse(resp), errorMessage, kiroModelID(pre, m), true), nil
 	}
 
@@ -187,17 +189,27 @@ func (f *Forwarder) observeKiroStream(sc kiroStreamConverter, label string, resp
 			f.stats.RecordRequestFull(0, 0, 0, 0, statsModelID(model), true)
 		}
 	}()
-	in, out := sc.Usage()
-	cacheR, cacheW := sc.CacheTokens()
+	var streamUsage localCompatUsage
+	responses, isResponses := sc.(*converter.ResponsesStreamConverter)
+	if isResponses {
+		streamUsage = responses.TokenUsage()
+	} else {
+		streamUsage.InputTokens, streamUsage.OutputTokens = sc.Usage()
+		streamUsage.CacheReadTokens, streamUsage.CacheWriteTokens = sc.CacheTokens()
+	}
 	outcome := sc.Outcome()
-	credits := store.CalculateCredits(in, out, cacheR, cacheW, model)
 	isUpstreamError := outcome != converter.StreamOutcomeCompleted && outcome != converter.StreamOutcomeClientCanceled
-	f.stats.RecordRequestFullWithCredits(in, out, cacheR, cacheW, credits, statsModelID(model), isUpstreamError)
+	usage, usageModel := streamUsage, model
+	if isUpstreamError {
+		usage, usageModel = pre.usage.usageForFailure(usage, model)
+	}
+	credits := store.CalculateCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, usageModel)
+	f.stats.RecordRequestFullWithCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, credits, statsModelID(usageModel), isUpstreamError)
 	errorMessage := ""
 	if err := sc.Error(); err != nil && outcome != converter.StreamOutcomeClientCanceled {
 		errorMessage = err.Error()
 	}
-	pre.usage.finish(resp.StatusCode, localCompatUsage{InputTokens: in, OutputTokens: out, CacheReadTokens: cacheR, CacheWriteTokens: cacheW}, errorMessage)
+	pre.usage.finish(resp.StatusCode, usage, errorMessage)
 	if onOutcome != nil {
 		onOutcome(outcome)
 	}
@@ -210,8 +222,23 @@ func (f *Forwarder) observeKiroStream(sc kiroStreamConverter, label string, resp
 	if label != "" {
 		prefix += "[" + label + "]"
 	}
-	logger.InfoWithMetaLazyDetail("forwarder", fmt.Sprintf("%s: model=%s outcome=%s in=%d out=%d cache_read=%d cache_write=%d", prefix, statsModelID(model), outcome, in, out, cacheR, cacheW), streamLogMeta(pre, model, resp, in, out, cacheR, cacheW, credits), func(maxBytes int) string {
-		return formatStreamCompletionDetail(resp, capture, in, out, cacheR, cacheW, maxBytes)
+	failureDetail := ""
+	if isUpstreamError {
+		capture = nil
+		if isResponses {
+			failureDetail = errorMessage
+		}
+	}
+	in, out, cacheR, cacheW := streamUsage.InputTokens, streamUsage.OutputTokens, streamUsage.CacheReadTokens, streamUsage.CacheWriteTokens
+	message := fmt.Sprintf("%s: model=%s outcome=%s", prefix, statsModelID(model), outcome)
+	logUsage, logCredits := &streamUsage, credits
+	if isUpstreamError && streamUsage == (localCompatUsage{}) {
+		logUsage, logCredits = nil, 0
+	} else {
+		message += fmt.Sprintf(" in=%d out=%d cache_read=%d cache_write=%d", in, out, cacheR, cacheW)
+	}
+	logger.InfoWithMetaLazyDetail("forwarder", message, streamLogMeta(pre, model, resp, in, out, cacheR, cacheW, logCredits), func(maxBytes int) string {
+		return formatStreamCompletionDetail(resp, capture, failureDetail, logUsage, maxBytes)
 	})
 	if outcome == converter.StreamOutcomeCompleted && onCompleted != nil {
 		onCompleted()
@@ -279,14 +306,15 @@ func formatUpstreamResponseDetail(resp *http.Response) string {
 	return string(b)
 }
 
-func formatStreamCompletionDetail(resp *http.Response, capture *streamCapture, in, out, cacheRead, cacheWrite int, maxBytes int) string {
-	data := map[string]interface{}{
-		"usage": map[string]int{
-			"input_tokens":       in,
-			"output_tokens":      out,
-			"cache_read_tokens":  cacheRead,
-			"cache_write_tokens": cacheWrite,
-		},
+func formatStreamCompletionDetail(resp *http.Response, capture *streamCapture, failureDetail string, usage *localCompatUsage, maxBytes int) string {
+	data := map[string]interface{}{}
+	if usage != nil {
+		data["usage"] = map[string]int{
+			"input_tokens":       usage.InputTokens,
+			"output_tokens":      usage.OutputTokens,
+			"cache_read_tokens":  usage.CacheReadTokens,
+			"cache_write_tokens": usage.CacheWriteTokens,
+		}
 	}
 	if resp != nil {
 		data["upstream_response"] = map[string]interface{}{
@@ -299,6 +327,9 @@ func formatStreamCompletionDetail(resp *http.Response, capture *streamCapture, i
 	}
 	if capture != nil {
 		data["upstream_stream"] = capture.String(maxBytes)
+	}
+	if failureDetail != "" {
+		data["failure_detail"] = failureDetail
 	}
 	b, _ := json.MarshalIndent(data, "", "  ")
 	return string(b)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"kiro-proxy/converter"
 	"kiro-proxy/router"
+	"kiro-proxy/store"
 	"net/http"
 	"strings"
 	"time"
@@ -339,7 +340,8 @@ func (s *Server) setupInterceptor() {
 			resp, err = s.forwarder.Forward(req, pre, route, s.logger)
 		}
 		if err != nil {
-			pre.usage.finish(http.StatusBadGateway, localCompatUsage{}, err.Error())
+			usage, usageModel := pre.usage.usageForFailure(localCompatUsage{}, route.Model)
+			pre.usage.finish(http.StatusBadGateway, usage, err.Error())
 			s.logAutoRequestResult(pre, "forward_failed", http.StatusBadGateway)
 			s.logger.ErrorWithMeta("forwarder", "转发失败: "+err.Error(), LogMeta{
 				Model:     statsModelID(route.Model),
@@ -350,7 +352,8 @@ func (s *Server) setupInterceptor() {
 					"conversation_id": pre.ConversationID,
 				},
 			})
-			s.stats.RecordRequestFull(0, 0, 0, 0, statsModelID(route.Model), true)
+			credits := store.CalculateCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, usageModel)
+			s.stats.RecordRequestFullWithCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, credits, statsModelID(usageModel), true)
 			if pre.Protocol == "kiro-runtime-responses" {
 				return req, errorResponse(req, http.StatusBadGateway, err.Error())
 			}

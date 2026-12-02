@@ -34,6 +34,9 @@ type requestUsageRecorder struct {
 	contentResponse *http.Response
 	once            sync.Once
 	autoReason      string
+	probeFailure    localCompatUsage
+	probeModel      *store.Model
+	probeEffort     reasoningEffortDecision
 }
 
 func newRequestUsageRecorder(db *store.DB, start time.Time, model *store.Model, requestPath, protocol string) *requestUsageRecorder {
@@ -57,6 +60,10 @@ func (r *requestUsageRecorder) setModel(model *store.Model) {
 	}
 	r.itemMu.Lock()
 	defer r.itemMu.Unlock()
+	r.setModelLocked(model)
+}
+
+func (r *requestUsageRecorder) setModelLocked(model *store.Model) {
 	r.model = model
 	r.item.ModelID = statsModelID(model)
 	r.item.Provider = model.Provider
@@ -64,6 +71,38 @@ func (r *requestUsageRecorder) setModel(model *store.Model) {
 	r.item.ServiceTier = model.ServiceTier
 	r.item.SelectedModelConfigID = model.ID
 	r.item.ReasoningEffort, _ = converter.NormalizeReasoningEffort(model.ReasoningEffort)
+}
+
+func (r *requestUsageRecorder) rememberProbeFailure(model *store.Model, err error) {
+	if r == nil || model == nil {
+		return
+	}
+	usage := precommitErrorUsage(err)
+	if usage == (localCompatUsage{}) {
+		return
+	}
+	r.itemMu.Lock()
+	r.probeFailure, r.probeModel = usage, model
+	r.probeEffort = reasoningEffortDecision{
+		Wire:      r.item.ReasoningEffort,
+		Requested: r.item.RequestedReasoningEffort,
+		Source:    reasoningEffortSource(r.item.ReasoningEffortSource),
+	}
+	r.itemMu.Unlock()
+}
+
+func (r *requestUsageRecorder) usageForFailure(usage localCompatUsage, model *store.Model) (localCompatUsage, *store.Model) {
+	if r == nil || usage != (localCompatUsage{}) {
+		return usage, model
+	}
+	r.itemMu.Lock()
+	defer r.itemMu.Unlock()
+	if r.probeModel != nil {
+		r.setModelLocked(r.probeModel)
+		r.setReasoningEffortDecisionLocked(r.probeEffort)
+		return r.probeFailure, r.probeModel
+	}
+	return usage, model
 }
 
 func (r *requestUsageRecorder) setRoute(route *router.Route) {
@@ -142,10 +181,14 @@ func (r *requestUsageRecorder) setReasoningEffortDecision(decision reasoningEffo
 		return
 	}
 	r.itemMu.Lock()
+	r.setReasoningEffortDecisionLocked(decision)
+	r.itemMu.Unlock()
+}
+
+func (r *requestUsageRecorder) setReasoningEffortDecisionLocked(decision reasoningEffortDecision) {
 	r.item.ReasoningEffort = decision.Wire
 	r.item.RequestedReasoningEffort = decision.Requested
 	r.item.ReasoningEffortSource = string(decision.Source)
-	r.itemMu.Unlock()
 }
 
 func (r *requestUsageRecorder) attemptStart() time.Time {
@@ -305,17 +348,19 @@ func (r *requestUsageRecorder) traceContext(ctx context.Context, attempt ...*ups
 			r.traceMu.Unlock()
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
+			op.observeConn(info)
 			r.traceMu.Lock()
 			r.trace.reusedConnection = info.Reused
 			r.trace.gotConnection = time.Now()
 			r.traceMu.Unlock()
 		},
+		WroteHeaders: func() { op.markRequestWrite(upstreamSendWriteStarted) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if op != nil {
 				if info.Err != nil {
-					op.mark(upstreamSendWriteStarted)
+					op.markRequestWrite(upstreamSendWriteStarted)
 				} else {
-					op.mark(upstreamSendWritten)
+					op.markRequestWrite(upstreamSendWritten)
 				}
 			}
 			r.traceMu.Lock()
@@ -414,6 +459,22 @@ func (r *requestUsageRecorder) observeUpstreamContent(resp *http.Response, model
 	r.content = metrics
 	r.contentResponse = resp
 	r.contentMu.Unlock()
+}
+
+func (r *requestUsageRecorder) acceptRawAnthropicEventAtEOF(resp *http.Response) {
+	if r == nil {
+		return
+	}
+	r.contentMu.Lock()
+	defer r.contentMu.Unlock()
+	if r.contentResponse != resp || r.content == nil {
+		r.content = newContentMetrics(r.contentOptions(contentMetricProtocolAnthropic, nil))
+		r.contentResponse = resp
+		resp.Body = r.content.wrap(resp.Body)
+	}
+	r.content.mu.Lock()
+	r.content.anthropicEventAtEOF = true
+	r.content.mu.Unlock()
 }
 
 func (r *requestUsageRecorder) finish(status int, usage localCompatUsage, errorMessage string) {

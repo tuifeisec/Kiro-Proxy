@@ -18,7 +18,7 @@ package converter
 
 import (
 	"bufio"
-	"fmt"
+	"cmp"
 	"io"
 	"log"
 	"strconv"
@@ -35,23 +35,24 @@ type ResponsesStreamConverter struct {
 	source    io.ReadCloser
 	closeOnce sync.Once
 
-	mu           sync.Mutex
-	inputTokens  int
-	outputTokens int
-	cacheRead    int
-	cacheWrite   int
-	outputChars  int
-	toolUsed     bool
-	responseID   string // 上游返回的 response ID（用于续传）
-	outcome      StreamOutcome
-	writeFailed  bool
-	done         chan struct{}
+	mu             sync.Mutex
+	usage          ResponsesTokenUsage
+	outputReported bool
+	outputChars    int
+	toolUsed       bool
+	responseID     string // 上游返回的 response ID（用于续传）
+	outcome        StreamOutcome
+	writeFailed    bool
+	done           chan struct{}
 
 	// 活跃工具调用：按 item_id 与 call_id 双索引，保证不同上游事件都能回填
 	toolsByItem            map[string]*respToolState
 	toolsByCall            map[string]*respToolState
 	toolOrder              []*respToolState
 	toolCallIDs            []string
+	pendingToolDeltas      []responsesToolDelta
+	outputTextSeen         map[responsesTextPart]bool
+	outputTextByIndex      map[responsesTextPart]string
 	reasoningText          strings.Builder
 	reasoningSummary       strings.Builder
 	reasoningTextDeltas    map[string]bool
@@ -72,9 +73,24 @@ type ResponsesStreamConverter struct {
 }
 
 type respToolState struct {
-	callID  string
-	name    string
-	gotArgs bool
+	itemID      string
+	callID      string
+	name        string
+	gotArgs     bool
+	placeholder string
+}
+
+type responsesTextPart struct {
+	itemID       string
+	outputIndex  int
+	contentIndex int
+}
+
+type responsesToolDelta struct {
+	ItemID    string `json:"item_id"`
+	CallID    string `json:"call_id"`
+	Delta     string `json:"delta"`
+	Arguments string `json:"arguments"`
 }
 
 func NewResponsesStreamConverter(source io.ReadCloser, modelID string, maxTokens int, inputPrice, outputPrice, cacheInputPrice, cacheOutputPrice, rateMultiplier float64) *ResponsesStreamConverter {
@@ -124,18 +140,22 @@ func (c *ResponsesStreamConverter) Close() error {
 
 // Usage 等待流结束后返回 token 用量（阻塞直到 done）
 func (c *ResponsesStreamConverter) Usage() (inputTokens, outputTokens int) {
-	<-c.done
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.inputTokens, c.outputTokens
+	usage := c.TokenUsage()
+	return usage.InputTokens, usage.OutputTokens
 }
 
 // CacheTokens 返回缓存命中/写入 token 数
 func (c *ResponsesStreamConverter) CacheTokens() (cacheRead, cacheWrite int) {
+	usage := c.TokenUsage()
+	return usage.CacheReadTokens, usage.CacheWriteTokens
+}
+
+// TokenUsage returns the final counters, including whether zero usage was reported.
+func (c *ResponsesStreamConverter) TokenUsage() ResponsesTokenUsage {
 	<-c.done
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.cacheRead, c.cacheWrite
+	return c.usage
 }
 
 // ResponseID 返回上游的 response ID（用于 previous_response_id 续传）
@@ -219,6 +239,7 @@ func (c *ResponsesStreamConverter) process(source io.ReadCloser) {
 		return
 	}
 	var readErr error
+	observedUsage := decodeResponsesTokenUsage(nil)
 
 	for {
 		eventType, data, err := readSSEEvent(reader)
@@ -231,7 +252,7 @@ func (c *ResponsesStreamConverter) process(source io.ReadCloser) {
 		}
 		data = strings.TrimSpace(data)
 		if data != "" && data != "[DONE]" {
-			c.handleEvent(eventType, data)
+			c.handleEvent(eventType, data, &observedUsage)
 		}
 		c.mu.Lock()
 		writeFailed := c.writeFailed
@@ -247,6 +268,9 @@ func (c *ResponsesStreamConverter) process(source io.ReadCloser) {
 		c.outcome = streamOutcomeFromReadError(readErr)
 	}
 	outcome := c.outcome
+	if outcome != StreamOutcomeCompleted {
+		c.usage = observedUsage.totals()
+	}
 	failureDetail := c.failureDetail
 	c.mu.Unlock()
 	if outcome != StreamOutcomeCompleted {
@@ -257,44 +281,119 @@ func (c *ResponsesStreamConverter) process(source io.ReadCloser) {
 	}
 	// 消息项没有 done 事件就完成的流在这里交还 <think> 拆分的缓冲
 	c.flushThinkSplit()
+	for _, tool := range c.toolOrder {
+		if !tool.gotArgs && tool.placeholder != "" && !c.write(ToolUseInputFrame(tool.callID, tool.name, tool.placeholder)) {
+			return
+		}
+		if !c.write(ToolUseStopFrame(tool.callID, tool.name)) {
+			return
+		}
+	}
 
 	// 结尾帧：与 OpenAI chat 路径保持一致（Kiro IDE 依赖这些帧判定完成）
 	c.mu.Lock()
-	in, out := c.inputTokens, c.outputTokens
-	cacheR := c.cacheRead
 	stopReason := "END_TURN"
 	if c.toolUsed {
 		stopReason = "TOOL_USE"
 	}
-	if out == 0 && c.outputChars > 0 {
-		out = c.outputChars / 4
-		if out == 0 {
-			out = 1
-		}
-		c.outputTokens = out
+	if !c.outputReported && c.outputChars > 0 {
+		c.usage.OutputTokens = max(1, c.outputChars/4)
+		c.usage.ExplicitZero = false
 	}
+	usage := c.usage
 	c.mu.Unlock()
 
 	if !c.write(MetadataStopFrame(stopReason)) {
 		return
 	}
-	if !c.write(ContextUsageFrame(in+out, c.maxTokens)) {
+	if !c.write(ContextUsageFrame(usage.InputTokens+usage.OutputTokens, c.maxTokens)) {
 		return
 	}
-	c.write(MeteringFrame(calcCredits(in, out, cacheR, 0, c.inputPrice, c.outputPrice, c.cacheInputPrice, c.cacheOutputPrice, c.rateMultiplier)))
+	c.write(MeteringFrame(calcCredits(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens,
+		c.inputPrice, c.outputPrice, c.cacheInputPrice, c.cacheOutputPrice, c.rateMultiplier)))
 }
 
-func (c *ResponsesStreamConverter) handleEvent(eventType, data string) {
-	if eventType == "" {
-		var envelope struct {
-			Type string `json:"type"`
+func (c *ResponsesStreamConverter) setUsage(usage ResponsesTokenUsage) {
+	if usage.InputTokens > 0 && usage.CacheReadTokens+usage.CacheWriteTokens > usage.InputTokens {
+		log.Printf("[stream_responses] cache_read(%d) + cache_write(%d) > input_tokens(%d)，已按 input_tokens 限制", usage.CacheReadTokens, usage.CacheWriteTokens, usage.InputTokens)
+		usage.CacheReadTokens = min(usage.CacheReadTokens, usage.InputTokens)
+		usage.CacheWriteTokens = min(usage.CacheWriteTokens, usage.InputTokens-usage.CacheReadTokens)
+	}
+	c.usage = usage
+}
+
+func (c *ResponsesStreamConverter) observeEnvelope(eventType, data string, observed *responsesUsageFields) (string, bool) {
+	var payload ResponsesEventFields
+	if !c.decodeEvent(data, &payload) {
+		return "", false
+	}
+	state := payload.Terminal(eventType)
+
+	var nestedUsage json.RawMessage
+	if state.Response != nil {
+		nestedUsage = state.Response.Usage
+	}
+	if state.Outcome != StreamOutcomeCompleted {
+		observed.accumulate(decodeResponsesEventUsage(payload.Usage, nestedUsage, state))
+	}
+	switch state.Outcome {
+	case StreamOutcomeUpstreamProtocolFailure:
+		if state.InvalidCompletion {
+			c.failUnparseable(data)
+			return "", false
 		}
-		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
-			c.failUnparseable(data, err)
+		event := state.EventType
+		if !responsesFailureEvent(event) && event != "response.completed" {
+			event = "error"
+		}
+		detail := responsesStreamFailureDetail(event, data)
+		c.mu.Lock()
+		if c.outcome == StreamOutcomePending {
+			c.outcome = StreamOutcomeUpstreamProtocolFailure
+			c.failureDetail = detail
+		}
+		c.mu.Unlock()
+		log.Printf("[stream_responses] %s", detail)
+		return "", false
+	case StreamOutcomeCompleted:
+		raw, usage := terminalResponsesUsage(payload.Usage, nestedUsage)
+		if len(raw) == 0 {
+			usage = *observed
+		}
+		response := state.Response
+		if response == nil {
+			response = &payload
+		}
+		var responseID string
+		if len(response.ID) > 0 && json.Unmarshal(response.ID, &responseID) != nil {
+			c.failUnparseable(data)
+			return "", false
+		}
+		c.mu.Lock()
+		if c.outcome == StreamOutcomePending {
+			c.outcome = StreamOutcomeCompleted
+			c.setUsage(usage.totals())
+			c.outputReported = usage.output >= 0 || (len(raw) > 0 && !usage.reported())
+			c.responseID = responseID
+		}
+		c.mu.Unlock()
+		return "", false
+	}
+	return state.EventType, true
+}
+
+func (c *ResponsesStreamConverter) handleEvent(eventType, data string, observed *responsesUsageFields) {
+	// Typed deltas without terminal or usage fields can use their existing decoder.
+	if eventType == "" || eventType == "message" || eventType == "response.completed" || responsesFailureEvent(eventType) ||
+		(strings.HasPrefix(data, "{") && (strings.Contains(data, "error") || strings.Contains(data, "failed") ||
+			strings.Contains(data, "complete") || strings.Contains(data, `"usage"`) || strings.Contains(data, `\`))) {
+		var pending bool
+		eventType, pending = c.observeEnvelope(eventType, data, observed)
+		if !pending {
 			return
 		}
-		eventType = envelope.Type
 	}
+
 	switch eventType {
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		var ev struct {
@@ -348,16 +447,50 @@ func (c *ResponsesStreamConverter) handleEvent(eventType, data string) {
 			c.showReasoning(isText, ev.Text)
 		}
 
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.output_text.done":
 		var ev struct {
-			Delta string `json:"delta"`
+			Delta        string `json:"delta"`
+			Text         string `json:"text"`
+			ItemID       string `json:"item_id"`
+			OutputIndex  *int   `json:"output_index"`
+			ContentIndex int    `json:"content_index"`
 		}
-		if c.decodeEvent(data, &ev) && ev.Delta != "" {
-			c.mu.Lock()
-			c.outputChars += len(ev.Delta)
-			c.mu.Unlock()
-			c.writeThinkSplit(c.thinkSplit.feed(ev.Delta))
+		if !c.decodeEvent(data, &ev) {
+			return
 		}
+		part := responsesTextPart{itemID: ev.ItemID, contentIndex: ev.ContentIndex}
+		indexPart := responsesTextPart{contentIndex: ev.ContentIndex}
+		if ev.OutputIndex != nil {
+			indexPart.outputIndex = *ev.OutputIndex
+		}
+		if ev.ItemID == "" {
+			part = indexPart
+		}
+		text := ev.Delta
+		if eventType == "response.output_text.done" {
+			indexOwner, seenIndex := c.outputTextByIndex[indexPart]
+			if c.outputTextSeen[part] || (seenIndex && (ev.ItemID == "" || (ev.OutputIndex != nil && indexOwner == ""))) {
+				return
+			}
+			text = ev.Text
+		}
+		if text == "" {
+			return
+		}
+		if c.outputTextSeen == nil {
+			c.outputTextSeen = make(map[responsesTextPart]bool)
+		}
+		c.outputTextSeen[part] = true
+		if ev.OutputIndex != nil {
+			if c.outputTextByIndex == nil {
+				c.outputTextByIndex = make(map[responsesTextPart]string)
+			}
+			c.outputTextByIndex[indexPart] = ev.ItemID
+		}
+		c.mu.Lock()
+		c.outputChars += len(text)
+		c.mu.Unlock()
+		c.writeThinkSplit(c.thinkSplit.feed(text))
 
 	case "response.output_item.added":
 		var ev struct {
@@ -390,7 +523,7 @@ func (c *ResponsesStreamConverter) handleEvent(eventType, data string) {
 		}
 		// 工具调用开始意味着正文结束，先交还 <think> 拆分的缓冲以保持帧顺序
 		c.flushThinkSplit()
-		st := &respToolState{callID: ev.Item.CallID, name: ev.Item.Name}
+		st := &respToolState{itemID: ev.Item.ID, callID: ev.Item.CallID, name: ev.Item.Name}
 		if ev.Item.ID != "" {
 			c.toolsByItem[ev.Item.ID] = st
 		}
@@ -403,28 +536,40 @@ func (c *ResponsesStreamConverter) handleEvent(eventType, data string) {
 		c.mu.Unlock()
 		c.toolOrder = append(c.toolOrder, st)
 		c.write(ToolUseStartFrame(ev.Item.CallID, ev.Item.Name))
+		pending := c.takeToolDeltas(ev.Item.ID, ev.Item.CallID)
 		// 个别上游在 added 时即给出完整 arguments（非增量），直接透传
-		if ev.Item.Arguments != "" {
+		if args := responsesItemArguments(ev.Item.Arguments, pending); isResponsesArgumentsPlaceholder(args) && pending == "" {
+			st.placeholder = args
+		} else if args != "" {
 			st.gotArgs = true
-			c.write(ToolUseInputFrame(ev.Item.CallID, ev.Item.Name, ev.Item.Arguments))
+			c.write(ToolUseInputFrame(ev.Item.CallID, ev.Item.Name, args))
 		}
 
 	case "response.function_call_arguments.delta":
-		var ev struct {
-			Delta  string `json:"delta"`
-			ItemID string `json:"item_id"`
-			CallID string `json:"call_id"`
-		}
+		var ev responsesToolDelta
 		if !c.decodeEvent(data, &ev) || ev.Delta == "" {
 			return
 		}
 		st := c.findTool(ev.ItemID, ev.CallID)
-		callID, name := ev.CallID, ""
 		if st != nil {
 			st.gotArgs = true
-			callID, name = st.callID, st.name
+			c.write(ToolUseInputFrame(st.callID, st.name, ev.Delta))
+		} else if ev.ItemID != "" || ev.CallID != "" {
+			c.pendingToolDeltas = append(c.pendingToolDeltas, ev)
 		}
-		c.write(ToolUseInputFrame(callID, name, ev.Delta))
+
+	case "response.function_call_arguments.done":
+		var ev responsesToolDelta
+		if c.decodeEvent(data, &ev) && ev.Arguments != "" {
+			if st := c.findTool(ev.ItemID, ev.CallID); st == nil {
+				if ev.ItemID != "" || ev.CallID != "" {
+					c.pendingToolDeltas = append(c.pendingToolDeltas, ev)
+				}
+			} else if !st.gotArgs {
+				st.gotArgs = true
+				c.write(ToolUseInputFrame(st.callID, st.name, ev.Arguments))
+			}
+		}
 
 	case "response.output_item.done":
 		var ev struct {
@@ -498,89 +643,36 @@ func (c *ResponsesStreamConverter) handleEvent(eventType, data string) {
 			}
 		}
 		c.mu.Lock()
+		c.toolUsed = true
 		c.toolCallIDs = appendUniqueToolCallID(c.toolCallIDs, callID)
 		c.mu.Unlock()
+		if st == nil {
+			c.flushThinkSplit()
+			c.write(ToolUseStartFrame(callID, name))
+		}
 		// 若全程没有 arguments 增量，但 done 带了完整 arguments，则补一帧 input
-		if (st == nil || !st.gotArgs) && ev.Item.Arguments != "" {
-			c.write(ToolUseInputFrame(callID, name, ev.Item.Arguments))
+		pending := c.takeToolDeltas(ev.Item.ID, callID)
+		if st == nil || !st.gotArgs {
+			args := responsesItemArguments(ev.Item.Arguments, pending)
+			if st != nil {
+				args = cmp.Or(args, st.placeholder)
+			}
+			if args != "" {
+				c.write(ToolUseInputFrame(callID, name, args))
+			}
 		}
 		c.write(ToolUseStopFrame(callID, name))
-		c.removeTool(ev.Item.ID, callID)
-
-	case "response.completed", "response.incomplete":
-		var ev struct {
-			Response struct {
-				ID    string `json:"id"`
-				Usage struct {
-					InputTokens           int `json:"input_tokens"`
-					OutputTokens          int `json:"output_tokens"`
-					PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
-					PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
-					InputTokensDetails    struct {
-						CachedTokens     int `json:"cached_tokens"`
-						CacheWriteTokens int `json:"cache_write_tokens"`
-					} `json:"input_tokens_details"`
-				} `json:"usage"`
-			} `json:"response"`
-		}
-		if c.decodeEvent(data, &ev) {
-			c.mu.Lock()
-			if eventType == "response.completed" {
-				if c.outcome == StreamOutcomePending {
-					c.outcome = StreamOutcomeCompleted
-				}
-			} else {
-				if c.outcome == StreamOutcomePending {
-					c.outcome = StreamOutcomeUpstreamProtocolFailure
-				}
-			}
-			if ev.Response.Usage.InputTokens > 0 {
-				c.inputTokens = ev.Response.Usage.InputTokens
-			}
-			if ev.Response.Usage.OutputTokens > 0 {
-				c.outputTokens = ev.Response.Usage.OutputTokens
-			}
-			if ev.Response.Usage.InputTokensDetails.CachedTokens > 0 {
-				c.cacheRead = ev.Response.Usage.InputTokensDetails.CachedTokens
-			}
-			if ev.Response.Usage.InputTokensDetails.CacheWriteTokens > 0 {
-				c.cacheWrite = ev.Response.Usage.InputTokensDetails.CacheWriteTokens
-			}
-			// DeepSeek/OpenAI-compatible usage fields.
-			if ev.Response.Usage.PromptCacheHitTokens > 0 {
-				c.cacheRead = ev.Response.Usage.PromptCacheHitTokens
-				if c.inputTokens == 0 {
-					c.inputTokens = ev.Response.Usage.PromptCacheHitTokens + ev.Response.Usage.PromptCacheMissTokens
-				}
-			}
-			if c.inputTokens > 0 && c.cacheRead+c.cacheWrite > c.inputTokens {
-				log.Printf("[stream_responses] cache_read(%d) + cache_write(%d) > input_tokens(%d)，已按 input_tokens 限制", c.cacheRead, c.cacheWrite, c.inputTokens)
-				c.cacheRead = min(c.cacheRead, c.inputTokens)
-				c.cacheWrite = min(c.cacheWrite, c.inputTokens-c.cacheRead)
-			}
-			if ev.Response.ID != "" {
-				c.responseID = ev.Response.ID
-			}
-			c.mu.Unlock()
-		}
-
-	case "response.failed", "error":
-		c.mu.Lock()
-		if c.outcome == StreamOutcomePending {
-			c.outcome = StreamOutcomeUpstreamProtocolFailure
-		}
-		c.mu.Unlock()
-		log.Printf("[stream_responses] 上游错误: %s", data)
+		c.removeTool(st)
 
 	default:
-		// 未知事件类型照常忽略，但不是 JSON 的事件说明流已损坏
 		if !json.Valid([]byte(data)) {
-			c.failUnparseable(data, fmt.Errorf("事件 %q 的 data 不是合法 JSON", eventType))
+			c.failUnparseable(data)
 		}
+
 	}
 }
 
-// findTool 按 item_id → call_id → 唯一活跃工具 的顺序查找
+// findTool 仅在事件没有标识时使用唯一活跃工具。
 func (c *ResponsesStreamConverter) findTool(itemID, callID string) *respToolState {
 	if itemID != "" {
 		if st := c.toolsByItem[itemID]; st != nil {
@@ -592,30 +684,55 @@ func (c *ResponsesStreamConverter) findTool(itemID, callID string) *respToolStat
 			return st
 		}
 	}
-	if len(c.toolOrder) == 1 {
+	if itemID == "" && callID == "" && len(c.toolOrder) == 1 {
 		return c.toolOrder[0]
 	}
 	return nil
 }
 
-func (c *ResponsesStreamConverter) removeTool(itemID, callID string) {
-	var target *respToolState
-	if itemID != "" {
-		target = c.toolsByItem[itemID]
-		delete(c.toolsByItem, itemID)
-	}
-	if callID != "" {
-		if target == nil {
-			target = c.toolsByCall[callID]
+func (c *ResponsesStreamConverter) takeToolDeltas(itemID, callID string) string {
+	var args strings.Builder
+	var completed string
+	remaining := c.pendingToolDeltas[:0]
+	for _, delta := range c.pendingToolDeltas {
+		if (delta.ItemID != "" && delta.ItemID == itemID) || (delta.CallID != "" && delta.CallID == callID) {
+			args.WriteString(delta.Delta)
+			completed = cmp.Or(delta.Arguments, completed)
+		} else {
+			remaining = append(remaining, delta)
 		}
-		delete(c.toolsByCall, callID)
 	}
-	if target != nil {
-		for i, st := range c.toolOrder {
-			if st == target {
-				c.toolOrder = append(c.toolOrder[:i], c.toolOrder[i+1:]...)
-				break
-			}
+	clear(c.pendingToolDeltas[len(remaining):])
+	c.pendingToolDeltas = remaining
+	return cmp.Or(completed, args.String())
+}
+
+func responsesItemArguments(itemArguments, pending string) string {
+	if pending != "" && isResponsesArgumentsPlaceholder(itemArguments) {
+		return pending
+	}
+	return cmp.Or(itemArguments, pending)
+}
+
+func isResponsesArgumentsPlaceholder(args string) bool {
+	args = strings.TrimSpace(args)
+	return len(args) >= 2 && args[0] == '{' && args[len(args)-1] == '}' && strings.TrimSpace(args[1:len(args)-1]) == ""
+}
+
+func (c *ResponsesStreamConverter) removeTool(target *respToolState) {
+	if target == nil {
+		return
+	}
+	if c.toolsByItem[target.itemID] == target {
+		delete(c.toolsByItem, target.itemID)
+	}
+	if c.toolsByCall[target.callID] == target {
+		delete(c.toolsByCall, target.callID)
+	}
+	for i, st := range c.toolOrder {
+		if st == target {
+			c.toolOrder = append(c.toolOrder[:i], c.toolOrder[i+1:]...)
+			break
 		}
 	}
 }

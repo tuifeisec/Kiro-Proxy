@@ -3,18 +3,111 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"kiro-proxy/converter"
 	"kiro-proxy/router"
 	"kiro-proxy/store"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type responsesHTTP2TestConn struct{ net.Conn }
+
+func (responsesHTTP2TestConn) ConnectionState() tls.ConnectionState {
+	return tls.ConnectionState{NegotiatedProtocol: "h2"}
+}
+
+func TestResponsesHTTP2DispatchTimeoutBeforeHeadersDoesNotReplay(t *testing.T) {
+	for _, withUsage := range []bool{false, true} {
+		f := NewForwarder(nil, nil)
+		defer f.CloseIdleConnections()
+		var usage *requestUsageRecorder
+		model := &store.Model{Provider: "openai", Endpoint: "/responses"}
+		if withUsage {
+			usage = newRequestUsageRecorder(nil, time.Now(), model, "/responses", "responses")
+		}
+		f.clients[""] = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			trace := httptrace.ContextClientTrace(req.Context())
+			trace.GotConn(httptrace.GotConnInfo{Conn: responsesHTTP2TestConn{}})
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		parent := withUpstreamRequestOperation(t.Context(), newUpstreamRequestOperation())
+		_, _, err := requestWithFirstByteTimeout(parent, 25*time.Millisecond, func(ctx context.Context) (*http.Response, error) {
+			return f.doRequest(ctx, "https://upstream.invalid/responses", []byte(`{"input":"test"}`), model, "", usage)
+		}, nil)
+		if !errors.Is(err, errFirstByteTimeout) || !errors.Is(err, errResponsesReplayUnsafe) ||
+			upstreamRequestOperationFromContext(parent).allowsProtocolFallback() {
+			t.Errorf("usage trace=%v: expected ambiguous timeout; got %v", withUsage, err)
+		}
+	}
+}
+
+func TestResponsesWriteStateIgnoresLocallyBufferedHTTP1Headers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	f := NewForwarder(nil, nil)
+	defer f.CloseIdleConnections()
+	attempt := &upstreamAttemptState{}
+	bufferedState := make(chan upstreamSendState, 1)
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		WroteHeaders: func() { bufferedState <- attempt.current() },
+	})
+	resp, err := f.doRequestWithOperation(ctx, server.URL+"/responses", []byte(`{"stream":true}`),
+		&store.Model{Provider: "openai", Endpoint: "/responses"}, "", nil, attempt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	select {
+	case state := <-bufferedState:
+		if state != upstreamSendNotStarted || attempt.current() != upstreamResponseHeaders {
+			t.Fatalf("state while buffering headers = %v, final = %v", state, attempt.current())
+		}
+	default:
+		t.Fatal("missing HTTP/1.1 header trace")
+	}
+}
+
+func TestResponsesWriteStateRejectsHTTP1AfterRequestBytes(t *testing.T) {
+	var received atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `{"stream":true}` {
+			t.Errorf("body=%q err=%v", body, err)
+		}
+		received.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack upstream connection: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	f := NewForwarder(nil, nil)
+	defer f.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := f.doRequest(ctx, server.URL+"/responses", []byte(`{"stream":true}`),
+		&store.Model{Provider: "openai", Endpoint: "/responses"}, "", nil)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, errResponsesReplayUnsafe) || !errors.Is(err, io.EOF) || received.Load() != 1 {
+		t.Fatalf("expected one written request and unreplayed EOF, requests=%d err=%v", received.Load(), err)
+	}
+}
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -178,9 +271,31 @@ func TestIsPreviousResponseRejected(t *testing.T) {
 	}
 }
 
+func TestFailureUsageRestoresReportingCandidateEffort(t *testing.T) {
+	first := &store.Model{ID: "first", ReasoningEffort: "low"}
+	second := &store.Model{ID: "second", ReasoningEffort: "medium"}
+	recorder := &requestUsageRecorder{}
+	recorder.setModel(first)
+	recorder.setReasoningEffortDecision(reasoningEffortDecision{
+		Wire: "high", Requested: "xhigh", Source: reasoningEffortSourceRequest,
+	})
+	want := localCompatUsage{OutputTokens: 3}
+	recorder.rememberProbeFailure(first, &responsesPrecommitError{cause: errSSEPrecommitUpstream, usage: want})
+	recorder.setModel(second)
+	recorder.setReasoningEffortDecision(reasoningEffortDecision{
+		Wire: "medium", Requested: "medium", Source: reasoningEffortSourceModel,
+	})
+	got, model := recorder.usageForFailure(localCompatUsage{}, second)
+	item := recorder.item
+	if got != want || model != first || item.SelectedModelConfigID != first.ID ||
+		item.ReasoningEffort != "high" || item.RequestedReasoningEffort != "xhigh" || item.ReasoningEffortSource != "request" {
+		t.Fatalf("restored usage=%+v model=%v item=%+v", got, model, item)
+	}
+}
+
 func TestMergeUsageObjectReadsOpenAICacheWrites(t *testing.T) {
 	var usage localCompatUsage
-	mergeUsageObject(&usage, []byte(`{
+	usage.MergeJSON([]byte(`{
 		"input_tokens": 1400,
 		"output_tokens": 9,
 		"input_tokens_details": {
@@ -673,7 +788,7 @@ func TestForwardSingleModelPreservesTransientStatusRetry(t *testing.T) {
 			return
 		}
 		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
-		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
 	}))
 	defer server.Close()
 
@@ -879,29 +994,87 @@ func TestSendWithRetryCommitsAfterResponsesMetadata(t *testing.T) {
 
 func TestResponsesOrCodexRequestUsesActualUpstreamURL(t *testing.T) {
 	model := &store.Model{Provider: "openai", Endpoint: "/responses"}
-	body := []byte(`{"stream":true}`)
-	if responsesOrCodexRequest(model, body, "https://upstream.example/v1/chat/completions") {
+	ctx := t.Context()
+	if responsesOrCodexRequest(ctx, model, "https://upstream.example/v1/chat/completions") {
 		t.Fatal("forced Chat request must not use Responses retry policy")
 	}
-	if !responsesOrCodexRequest(model, body, "https://upstream.example/v1/responses") {
+	if !responsesOrCodexRequest(ctx, model, "https://upstream.example/v1/responses") {
 		t.Fatal("Responses URL must use Responses retry policy")
 	}
+	for _, upstreamURL := range []string{
+		"https://upstream.example/v1/responses?route=/chat/completions",
+		"https://upstream.example/v1/responses#/chat/completions",
+	} {
+		if !responsesOrCodexRequest(ctx, model, upstreamURL) {
+			t.Errorf("Responses write protection lost for %s", upstreamURL)
+		}
+	}
+	if responsesOrCodexRequest(ctx, model, "https://upstream.example/v1/chat/completions?route=/responses") {
+		t.Error("Chat path acquired Responses write protection")
+	}
+	if sseProtocol("openai", "https://upstream.example/v1/chat/completions?route=/responses") != sseProbeChat {
+		t.Error("Chat path used the Responses SSE probe")
+	}
 	codexModel := &store.Model{Provider: "codex", Endpoint: "/chat/completions"}
-	if !responsesOrCodexRequest(codexModel, body, "https://upstream.example/v1/chat/completions") {
+	if !responsesOrCodexRequest(ctx, codexModel, "https://upstream.example/v1/chat/completions") {
 		t.Fatal("Codex must retain Responses-like retry policy")
+	}
+	model.Endpoint = "/chat/completions"
+	responsesCtx := withUpstreamContentProtocol(ctx, contentMetricProtocolResponses)
+	if responsesOrCodexRequest(ctx, model, "https://upstream.example/custom") ||
+		!responsesOrCodexRequest(responsesCtx, model, "https://upstream.example/custom") ||
+		responsesOrCodexRequest(responsesCtx, model, "https://upstream.example/v1/chat/completions") {
+		t.Fatal("custom URL did not respect dispatched protocol or native Chat path lost precedence")
+	}
+}
+
+func TestKiroConverterSelectionIgnoresEndpointQuery(t *testing.T) {
+	cases := []struct {
+		name, endpoint, base, protocol string
+		disableSuffix, classifier      bool
+		wantURL                        string
+	}{
+		{"chat retains responses query", "/chat/completions?route=/responses&value=%2f", "https://upstream.example/v1", "chat", false, false,
+			"https://upstream.example/v1/chat/completions?route=/responses&value=%2f"},
+		{"responses retains chat query", "/responses?route=/chat/completions&value=%2f", "https://upstream.example/v1", "responses", false, false,
+			"https://upstream.example/v1/responses?route=/chat/completions&value=%2f"},
+		{"native complete URL wins", "/responses", "https://upstream.example/v1/chat/completions?route=/responses", "chat", true, false,
+			"https://upstream.example/v1/chat/completions?route=/responses"},
+		{"classifier rewrites absolute path", "https://other.example/v1/responses?route=/responses&value=%2f", "https://upstream.example/v1", "chat", false, true,
+			"https://other.example/v1/chat/completions?route=/responses&value=%2f"},
+		{"base query retained after path append", "/responses", "https://upstream.example/v1?route=/chat/completions&value=%2f", "responses", false, false,
+			"https://upstream.example/v1/responses?route=/chat/completions&value=%2f"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pre := &Preflight{Protocol: "kiro", Conv: &converter.ParsedConversation{IsClassifier: tc.classifier}}
+			model := &store.Model{Provider: "openai", Endpoint: tc.endpoint, BaseURL: tc.base, DisableAutoSuffix: tc.disableSuffix, ModelID: "gpt-5"}
+			body, target, err := convertRequest(pre, model)
+			key := `"messages":`
+			if tc.protocol == "responses" {
+				key = `"input":`
+			}
+			if err != nil || target != tc.wantURL || !bytes.Contains(body, []byte(key)) ||
+				string(upstreamContentProtocolForCandidate(pre, model, false)) != tc.protocol {
+				t.Fatalf("target=%q body=%s protocol=%s err=%v", target, body, upstreamContentProtocolForCandidate(pre, model, false), err)
+			}
+			response := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(""))}
+			if got := contentMetricProtocolForResponse(response, model.Provider, target); string(got) != tc.protocol {
+				t.Errorf("usage observer selected %q for %s, want %q", got, target, tc.protocol)
+			}
+		})
 	}
 }
 
 func TestRequestWithProtocolFallbackDoesNotReplayWrittenResponsesRequest(t *testing.T) {
 	var attempts atomic.Int32
 	model := &store.Model{Provider: "openai", Endpoint: "/responses"}
-	body := []byte(`{"stream":true}`)
 	send := func(ctx context.Context) (*http.Response, error) {
 		attempts.Add(1)
 		operation := upstreamRequestOperationFromContext(ctx)
 		attempt := &upstreamAttemptState{}
 		attempt.mark(upstreamSendWritten)
-		operation.recordAttempt(model, body, "https://upstream.example/v1/responses", attempt)
+		operation.recordAttempt(responsesOrCodexRequest(ctx, model, "https://upstream.example/v1/responses?route=/chat/completions"), attempt)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
