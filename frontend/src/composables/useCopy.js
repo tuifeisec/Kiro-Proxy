@@ -24,8 +24,10 @@ function fallbackCopy(text) {
 export function useCopy() {
   const copied = ref(false)
   let resetTimer = null
+  let disposed = false
 
   function markCopied() {
+    if (disposed) return
     copied.value = true
     clearTimeout(resetTimer)
     resetTimer = setTimeout(() => { copied.value = false }, COPIED_RESET_DELAY)
@@ -41,6 +43,7 @@ export function useCopy() {
       markCopied()
       return true
     } catch {
+      if (disposed) return false
       try {
         fallbackCopy(text)
         markCopied()
@@ -51,7 +54,10 @@ export function useCopy() {
     }
   }
 
-  onScopeDispose(() => clearTimeout(resetTimer))
+  onScopeDispose(() => {
+    disposed = true
+    clearTimeout(resetTimer)
+  })
 
   return { copied, copy }
 }

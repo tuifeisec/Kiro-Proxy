@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, shallowRef } from 'vue'
 import { useWebSocket } from '../composables/useWebSocket.js'
 import LogFilter from '../components/inspector/LogFilter.vue'
 import LogList from '../components/inspector/LogList.vue'
@@ -13,7 +13,7 @@ import { getLogDetail, updateLogDetail } from '../api/logs.js'
 
 const { messages, connected, clearMessages } = useWebSocket()
 
-const selected = ref(null)
+const selected = shallowRef(null)
 const filter = ref({ search: '', level: '', includeDetail: false })
 const proxyMode = ref('forward')
 const logDetailMode = ref('summary')

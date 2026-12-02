@@ -1,58 +1,83 @@
 // useWebSocket.js
 // 全局单例 WebSocket：日志在模块级共享，切换路由不丢失
 
-import { ref } from 'vue'
+import { markRaw, ref, shallowRef } from 'vue'
 
-const messages = ref([])
+const messages = shallowRef([])
 const connected = ref(false)
 const MAX_MESSAGES = 500
 const MAX_PENDING_MESSAGES = 500
 const MAX_TOTAL_DETAIL_BYTES = 8 * 1024 * 1024
 const MAX_MESSAGE_DETAIL_BYTES = 512 * 1024
+const TRUNCATED_DETAIL_SUFFIX = '\n\n... 已截断，原始详情过大。'
+const detailEncoder = new TextEncoder()
+const truncationBytes = detailEncoder.encode(TRUNCATED_DETAIL_SUFFIX).length
+const detailSizes = new WeakMap()
+let detailScratch
 let messageSequence = 0
 
 function detailBytes(msg) {
-  return typeof msg?.detail === 'string' ? msg.detail.length : 0
+  return detailSizes.get(msg) ?? 0
 }
 
 function normalizeMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg
   const detail = msg.detail
   const normalized = msg.id ? msg : { ...msg, id: `ws-${Date.now()}-${messageSequence++}` }
-  if (typeof detail !== 'string' || detail.length <= MAX_MESSAGE_DETAIL_BYTES) return normalized
-
-  return {
-    ...normalized,
-    detail: `${detail.slice(0, MAX_MESSAGE_DETAIL_BYTES)}\n\n... 已截断，原始详情过大。`,
+  if (typeof detail === 'string' && detail.length) {
+    detailScratch ??= new Uint8Array(MAX_MESSAGE_DETAIL_BYTES)
+    const { read, written } = detailEncoder.encodeInto(detail, detailScratch)
+    if (read < detail.length) {
+      normalized.detail = detail.slice(0, read) + TRUNCATED_DETAIL_SUFFIX
+      detailSizes.set(normalized, written + truncationBytes)
+    } else {
+      detailSizes.set(normalized, written)
+    }
   }
+  return markRaw(normalized)
 }
 
-function trimMessages(list, maxMessages = MAX_MESSAGES) {
-  let totalDetailBytes = list.reduce((total, msg) => total + detailBytes(msg), 0)
-  while (list.length > maxMessages || totalDetailBytes > MAX_TOTAL_DETAIL_BYTES) {
-    const removed = list.shift()
-    if (!removed) break
-    totalDetailBytes -= detailBytes(removed)
-  }
-}
-
-// rAF 合帧：到达的消息先进入普通缓冲，每帧最多 flush 一次到响应式 messages，
-// 同时限制条数和 detail 总大小，避免转发模式长时间运行后 WebView 内存膨胀。
-let pendingMessages = []
+// rAF 暂停时环形缓冲仍逐条执行容量限制，淘汰只移动下标并释放旧引用。
+const pendingMessages = new Array(MAX_PENDING_MESSAGES)
+let pendingHead = 0
+let pendingCount = 0
+let pendingDetailBytes = 0
+let messagesDetailBytes = 0
 let flushHandle = 0
 
 function flushMessages() {
   flushHandle = 0
-  if (!pendingMessages.length) return
-  const batch = pendingMessages
-  pendingMessages = []
-  messages.value.push(...batch)
-  trimMessages(messages.value)
+  if (!pendingCount) return
+  const previous = messages.value
+  let first = 0
+  messagesDetailBytes += pendingDetailBytes
+  while (previous.length - first + pendingCount > MAX_MESSAGES || messagesDetailBytes > MAX_TOTAL_DETAIL_BYTES) {
+    messagesDetailBytes -= detailBytes(previous[first++])
+  }
+  const next = previous.slice(first)
+  for (let i = 0; i < pendingCount; i++) {
+    const index = (pendingHead + i) % MAX_PENDING_MESSAGES
+    next.push(pendingMessages[index])
+    pendingMessages[index] = undefined
+  }
+  pendingHead = 0
+  pendingCount = 0
+  pendingDetailBytes = 0
+  messages.value = next
 }
 
 function enqueueMessage(msg) {
-  pendingMessages.push(normalizeMessage(msg))
-  trimMessages(pendingMessages, MAX_PENDING_MESSAGES)
+  const normalized = normalizeMessage(msg)
+  const bytes = detailBytes(normalized)
+  while (pendingCount === MAX_PENDING_MESSAGES || pendingDetailBytes + bytes > MAX_TOTAL_DETAIL_BYTES) {
+    pendingDetailBytes -= detailBytes(pendingMessages[pendingHead])
+    pendingMessages[pendingHead] = undefined
+    pendingHead = (pendingHead + 1) % MAX_PENDING_MESSAGES
+    pendingCount--
+  }
+  pendingMessages[(pendingHead + pendingCount) % MAX_PENDING_MESSAGES] = normalized
+  pendingCount++
+  pendingDetailBytes += bytes
   if (!flushHandle) {
     flushHandle = requestAnimationFrame(flushMessages)
   }
@@ -63,7 +88,10 @@ function cancelPendingFlush() {
     cancelAnimationFrame(flushHandle)
     flushHandle = 0
   }
-  pendingMessages = []
+  pendingMessages.fill(undefined)
+  pendingHead = 0
+  pendingCount = 0
+  pendingDetailBytes = 0
 }
 
 const RECONNECT_BASE_DELAY_MS = 2000
@@ -130,6 +158,8 @@ function connect() {
 
 function clearMessages() {
   cancelPendingFlush()
+  detailScratch?.fill(0)
+  messagesDetailBytes = 0
   messages.value = []
 }
 

@@ -4,6 +4,7 @@ import { getRequestUsage } from '../api/requestUsage.js'
 import IconClose from '../components/icons/IconClose.vue'
 import IconSearch from '../components/icons/IconSearch.vue'
 import IconCopy from '../components/icons/IconCopy.vue'
+import { useCopy } from '../composables/useCopy.js'
 import { useToast } from '../composables/useToast.js'
 import { statsDaysAgo } from '../utils/date.js'
 import { formatNum, formatTokenRate, formatUsd } from '../utils/format.js'
@@ -30,9 +31,10 @@ const tableScrollRef = ref(null)
 const detailRef = ref(null)
 const detailCloseRef = ref(null)
 const { showToast } = useToast()
+const { copy } = useCopy()
 let detailLastFocused = null
 let refreshInFlight = false
-let refreshPending = false
+let pendingRefresh = null
 let refreshTimer = null
 let disposed = false
 
@@ -166,8 +168,11 @@ function cacheTokens(item) {
 }
 
 async function load(resetPage = false, resetScroll = resetPage) {
+  if (disposed) return
   if (refreshInFlight) {
-    refreshPending = refreshPending || resetPage
+    pendingRefresh ??= { resetPage: false, resetScroll: false }
+    pendingRefresh.resetPage ||= resetPage
+    pendingRefresh.resetScroll ||= resetScroll
     return
   }
   if (resetPage) currentPage.value = 1
@@ -186,6 +191,7 @@ async function load(resetPage = false, resetScroll = resetPage) {
       provider: provider.value.trim(),
       status: status.value,
     })
+    if (disposed) return
     items.value = data.items || []
     // 轮询等静默刷新（resetPage=false）后同步详情：记录仍在列表则指向最新对象，已被清理或翻出当前筛选则关闭详情。
     if (!resetPage && selectedItem.value) {
@@ -199,18 +205,18 @@ async function load(resetPage = false, resetScroll = resetPage) {
     totalPages.value = Number(data.total_pages || 0)
     if (resetScroll) {
       await nextTick()
-      if (tableScrollRef.value) tableScrollRef.value.scrollTop = 0
+      if (!disposed && tableScrollRef.value) tableScrollRef.value.scrollTop = 0
     }
   } catch (e) {
     // 轮询瞬时失败保留已加载数据避免界面闪空（与 useDailyStats 同策略），错误由横幅展示。
-    error.value = e.message || String(e)
+    if (!disposed) error.value = e.message || String(e)
   } finally {
-    loading.value = false
     refreshInFlight = false
-    if (!disposed && refreshPending) {
-      const pendingReset = refreshPending
-      refreshPending = false
-      void load(pendingReset)
+    if (!disposed) loading.value = false
+    if (!disposed && pendingRefresh) {
+      const pending = pendingRefresh
+      pendingRefresh = null
+      void load(pending.resetPage, pending.resetScroll)
     }
   }
 }
@@ -264,11 +270,12 @@ function handleKeydown(event) {
 async function copyText(value, successMessage) {
   const text = String(value || '').trim()
   if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
+  const copied = await copy(text)
+  if (disposed) return
+  if (copied) {
     showToast(successMessage)
-  } catch (e) {
-    showToast(e?.message || '复制失败', { tone: 'error' })
+  } else {
+    showToast('复制失败', { tone: 'error' })
   }
 }
 
@@ -301,7 +308,7 @@ function applyAutoRange() {
 applyAutoRange()
 
 function refreshTimerTick() {
-  if (document.hidden) return
+  if (document.hidden || refreshInFlight) return
   // 跨自然日后自动跟进新统计范围；用户手动改过范围则不覆盖。
   const nextStart = statsDaysAgo(6)
   const nextEnd = statsDaysAgo(0)
@@ -327,7 +334,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
-  cancelTooltipRaf()
+  pendingRefresh = null
+  hideTooltip()
   if (refreshTimer) clearInterval(refreshTimer)
   refreshTimer = null
   document.removeEventListener('visibilitychange', handleVisibilityChange)

@@ -27,7 +27,6 @@ import {
   pathOnlyNodeRuleConflictMessage,
   parseAutoDutyConfig,
   resolveAutoTarget,
-  validateAutoDutyConfig,
 } from '../../utils/autoDutyConfig.js'
 import {
   autoNodeContextEntries,
@@ -98,6 +97,13 @@ const enabledGroups = computed(() => groups.value.filter((group) => (
   resolveAutoTarget(group.id, models.value, groups.value).kind === 'group' &&
   autoTargetGroupCandidates(group.id, models.value, groups.value).length > 0
 )))
+const baseTargetOptions = computed(() => [
+  ...selectableModels.value.map((model) => ({ id: model.id, label: modelIdentity(model), disabled: false })),
+  ...enabledGroups.value.map((group) => ({ id: group.id, label: groupIdentity(group), disabled: false })),
+])
+const baseTargetIds = computed(() => new Set(baseTargetOptions.value.map(({ id }) => id)))
+const overrideByIdentity = computed(() => indexNodeRules(config.value.node_overrides))
+const bindingByIdentity = computed(() => indexNodeRules(config.value.node_bindings))
 const availableTargetCount = computed(() => selectableModels.value.length + enabledGroups.value.length)
 const modelById = computed(() => new Map(models.value.map((model) => [model.id, model])))
 const duties = computed(() => AUTO_DUTY_LAYOUTS[config.value.layout])
@@ -130,7 +136,9 @@ const migrationPreview = computed(() => migrationMappings.value.map(([stage, dut
   const label = AUTO_DUTY_LAYOUTS[layout].find((item) => item.key === duty)?.label || duty
   return `${stage} → ${label}：${legacyData.value?.stage_models?.[stage] || '留空'}`
 }))
-const formErrors = computed(() => validateAutoDutyConfig(config.value, models.value, groups.value))
+const draftValidationIssues = computed(() => autoDutyValidationIssues(config.value, models.value, groups.value))
+const formErrors = computed(() => draftValidationIssues.value.map(({ message }) => message))
+const existingIssueKeys = computed(() => new Set(draftValidationIssues.value.map(({ key }) => key)))
 const canSave = computed(() => (
   !loading.value && !saving.value && !loadError.value && !configError.value &&
   (!legacyData.value || migrationActive.value) && formErrors.value.length === 0 &&
@@ -160,6 +168,18 @@ const filteredCatalogCards = computed(() => {
     return catalogSearchText(card).toLocaleLowerCase().includes(query)
   })
 })
+const catalogRows = computed(() => filteredCatalogCards.value.map((card) => {
+  const observation = card.latestRoute
+  const selection = quickSelectionFor(card)
+  const details = quickSelectionDetails(selection)
+  const overrideIndex = nodeOverrideIndex(observation)
+  const override = config.value.node_overrides[overrideIndex] ?? null
+  const binding = nodeBindingForObservation(observation)
+  const pathOnly = isPathOnlyNodeIdentity(observation)
+  const errors = selection ? quickRuleValidationErrors(observation, selection, details) : []
+  const actionLabel = quickActionLabel(details, override, binding, pathOnly)
+  return { card, selection, details, errors, override, overrideIndex, binding, pathOnly, actionLabel }
+}))
 const filteredActivityNodes = computed(() => {
   const query = catalogSearch.value.trim().toLocaleLowerCase()
   return (historyData.value?.activity_nodes || []).filter((item) => item?.has_auto_route === false).filter((item) => {
@@ -294,32 +314,23 @@ function quickTargetOption(targetId, kind) {
 }
 
 function optionsFor(currentId) {
-  const options = selectableModels.value
-    .map((model) => ({ id: model.id, label: modelIdentity(model), disabled: false }))
-  for (const group of enabledGroups.value) {
-    if (resolveAutoTarget(group.id, models.value, groups.value).kind === 'group') {
-      options.push({ id: group.id, label: groupIdentity(group), disabled: false })
-    }
+  if (!currentId || baseTargetIds.value.has(currentId)) return baseTargetOptions.value
+  const target = resolveAutoTarget(currentId, models.value, groups.value)
+  let reason = '配置不存在，保留现有值'
+  if (target.kind === 'collision') reason = '模型/分组 ID 冲突，保留现有值'
+  else if (target.kind === 'model') reason = '模型已停用，保留现有值'
+  else if (target.kind === 'group') {
+    reason = target.group.enabled !== true
+      ? '分组已停用，保留现有值'
+      : autoTargetGroupCandidates(currentId, models.value, groups.value).length === 0
+        ? '分组没有启用候选，保留现有值'
+        : '分组不可用，保留现有值'
   }
-  if (currentId && !options.some((option) => option.id === currentId)) {
-    const target = resolveAutoTarget(currentId, models.value, groups.value)
-    let reason = '配置不存在，保留现有值'
-    if (target.kind === 'collision') reason = '模型/分组 ID 冲突，保留现有值'
-    else if (target.kind === 'model') reason = '模型已停用，保留现有值'
-    else if (target.kind === 'group') {
-      reason = target.group.enabled !== true
-        ? '分组已停用，保留现有值'
-        : autoTargetGroupCandidates(currentId, models.value, groups.value).length === 0
-          ? '分组没有启用候选，保留现有值'
-          : '分组不可用，保留现有值'
-    }
-    options.unshift({
-      id: currentId,
-      label: `${targetIdentity(currentId)}（${reason}）`,
-      disabled: true,
-    })
-  }
-  return options
+  return [{
+    id: currentId,
+    label: `${targetIdentity(currentId)}（${reason}）`,
+    disabled: true,
+  }, ...baseTargetOptions.value]
 }
 
 function effortOptions(modelId, currentEffort) {
@@ -432,9 +443,8 @@ function quickSelectionDetails(selection) {
   return { error: '快捷规则选择无效。' }
 }
 
-function quickRuleValidationErrors(observation, selection) {
+function quickRuleValidationErrors(observation, selection, details = quickSelectionDetails(selection)) {
   const errors = nodeIdentityErrors(observation)
-  const details = quickSelectionDetails(selection)
   if (!details) return [...errors, '请选择职责、模型或分组。']
   if (details.error) errors.push(details.error)
   const pathConflict = pathOnlyNodeRuleConflictMessage(config.value, observation)
@@ -454,17 +464,13 @@ function quickRuleValidationErrors(observation, selection) {
 }
 
 function newlyIntroducedAutoDutyIssues(candidate) {
-  const existingKeys = new Set(autoDutyValidationIssues(config.value, models.value, groups.value).map((issue) => issue.key))
+  const existingKeys = existingIssueKeys.value
   return autoDutyValidationIssues(candidate, models.value, groups.value).filter((issue) => !existingKeys.has(issue.key))
 }
 
 function cloneConfigForQuickRule() {
-  return {
-    ...config.value,
-    duty_models: Object.fromEntries(Object.entries(config.value.duty_models).map(([key, value]) => [key, { ...value }])),
-    node_bindings: config.value.node_bindings.map((item) => ({ ...item })),
-    node_overrides: config.value.node_overrides.map((item) => ({ ...item })),
-  }
+  // 快捷规则只替换节点规则数组，规则 helper 会复制被修改的数组。
+  return { ...config.value }
 }
 
 function applyQuickSelection(candidate, observation, details) {
@@ -500,7 +506,7 @@ function buildBatchCandidate() {
   const details = quickSelectionDetails(batchQuickSelection.value)
   for (const card of selectedBatchObservations.value) {
     const observation = card.latestRoute
-    const cardErrors = quickRuleValidationErrors(observation, batchQuickSelection.value)
+    const cardErrors = quickRuleValidationErrors(observation, batchQuickSelection.value, details)
     errors.push(...cardErrors.map((error) => `${stableObservationLabel(observation)}：${error}`))
     if (!cardErrors.length && details) applyQuickSelection(candidate, observation, details)
   }
@@ -551,20 +557,18 @@ function canSelectBatchIdentity(card) {
   return card.identityComplete && nodeIdentityErrors(card.latestRoute).length === 0
 }
 
-function quickActionLabel(card) {
-  const observation = card.latestRoute
-  const details = quickSelectionDetails(quickSelectionFor(card))
+function quickActionLabel(details, override, binding, pathOnly) {
   if (!details) return '快捷添加'
   if (details.kind === 'binding') {
-    if (nodeOverrideForObservation(observation)) return '切换到职责绑定并删除覆盖'
-    return nodeBindingForObservation(observation) ? '更新职责绑定' : '快捷添加职责绑定'
+    if (override) return '切换到职责绑定并删除覆盖'
+    return binding ? '更新职责绑定' : '快捷添加职责绑定'
   }
-  if (isPathOnlyNodeIdentity(observation) && nodeBindingForObservation(observation)) {
-    return nodeOverrideForObservation(observation)
+  if (pathOnly && binding) {
+    return override
       ? '更新独立规则并替换同身份职责绑定'
       : '切换到独立规则并替换同身份职责绑定'
   }
-  return nodeOverrideForObservation(observation) ? '更新独立规则' : '添加独立规则'
+  return override ? '更新独立规则' : '添加独立规则'
 }
 
 function applyQuickRule(card) {
@@ -633,8 +637,7 @@ function isPathOnlyNodeIdentity(record) {
 
 function cardHasRule(card) {
   if (!card?.identityComplete) return false
-  return config.value.node_bindings.some((item) => observationIdentity(item) === card.identityKey) ||
-    config.value.node_overrides.some((item) => observationIdentity(item) === card.identityKey)
+  return bindingByIdentity.value.has(card.identityKey) || overrideByIdentity.value.has(card.identityKey)
 }
 
 function catalogCardSortPriority(card) {
@@ -671,10 +674,10 @@ function catalogSearchText(card) {
   return values.filter((value) => typeof value === 'string').join(' ')
 }
 
-function cardFilterLabel(card) {
+function cardFilterLabel(card, override, binding) {
   if (!card.identityComplete) return '节点身份不完整'
-  if (nodeOverrideForObservation(card.latestRoute)) return '已有独立规则'
-  if (nodeBindingForObservation(card.latestRoute)) return '已有职责绑定'
+  if (override) return '已有独立规则'
+  if (binding) return '已有职责绑定'
   return '待配置'
 }
 
@@ -911,15 +914,21 @@ function isObservedCustomRule(observation) {
 }
 
 function hasCustomRuleForObservation(observation) {
-  if (!nodeIdentityComplete(observation)) return false
-  const identity = observationIdentity(observation)
-  return config.value.node_overrides.some((item) => observationIdentity(item) === identity)
+  return nodeOverrideIndex(observation) >= 0
+}
+
+function indexNodeRules(rules) {
+  const indexed = new Map()
+  for (const [index, rule] of rules.entries()) {
+    const identity = observationIdentity(rule)
+    if (!indexed.has(identity)) indexed.set(identity, { rule, index })
+  }
+  return indexed
 }
 
 function nodeOverrideIndex(observation) {
   if (!nodeIdentityComplete(observation)) return -1
-  const identity = observationIdentity(observation)
-  return config.value.node_overrides.findIndex((item) => observationIdentity(item) === identity)
+  return overrideByIdentity.value.get(observationIdentity(observation))?.index ?? -1
 }
 
 function nodeOverrideForObservation(observation) {
@@ -929,8 +938,7 @@ function nodeOverrideForObservation(observation) {
 
 function nodeBindingForObservation(observation) {
   if (!nodeIdentityComplete(observation)) return null
-  const identity = observationIdentity(observation)
-  return config.value.node_bindings.find((item) => observationIdentity(item) === identity) || null
+  return bindingByIdentity.value.get(observationIdentity(observation))?.rule ?? null
 }
 
 function bindingTargetLabel(item) {
@@ -1319,13 +1327,13 @@ onBeforeUnmount(() => closeDescriptionDialog(false))
                   <p v-else-if="batchQuickPreview?.kind === 'override'" class="mt-2 text-[10px] leading-4 text-ink-3" :title="batchQuickPreview.modelId">将使用 {{ batchQuickPreview.targetLabel }} / {{ describeEffort(batchQuickPreview.effort) }}；等级取目标配置的默认值。已存在的同身份独立规则会被更新；path-only 身份会替换并删除同身份职责绑定，完整三元组身份保留职责绑定并由独立规则优先。若规则冲突涉及 path-only 身份，批量应用会被阻止；不同完整三元组之间可共用路径。</p>
                   <p v-if="batchValidationErrors.length" class="mt-2 text-[10px] leading-4 text-danger" role="alert">{{ batchValidationErrors.join('；') }}</p>
                 </section>
-                <article v-for="card in filteredCatalogCards" :key="card.key" class="rounded-md border border-line-2 p-2.5 text-[10px] leading-4 text-ink-3">
+                <article v-for="{ card, selection, details, errors, override, overrideIndex, binding, pathOnly, actionLabel } in catalogRows" :key="card.key" class="rounded-md border border-line-2 p-2.5 text-[10px] leading-4 text-ink-3">
                   <div class="flex flex-wrap items-start justify-between gap-2">
                     <div class="flex min-w-0 items-start gap-2">
                       <input v-if="card.identityComplete" type="checkbox" class="mt-0.5 accent-primary" :checked="isBatchIdentitySelected(card)" :disabled="!canSelectBatchIdentity(card) && !isBatchIdentitySelected(card)" :aria-label="`批量选择 ${nodeTitle(card)}`" @change="setBatchIdentitySelected(card, $event.target.checked)" />
                       <span v-else class="mt-0.5 rounded border border-warning-tint-line px-1 text-[9px] text-warning-fg" title="存在节点线索，但身份不完整，不能配置规则">身份不完整</span>
                       <div class="min-w-0">
-                        <div class="flex flex-wrap items-center gap-2"><strong class="text-ink-2">{{ cardWorkflowName(card) || nodeTitle(card) }}</strong><span v-if="cardWorkflowName(card)" class="font-mono text-ink-4">节点 {{ nodeTitle(card) }}</span><span class="rounded border border-line-2 px-1.5 py-0.5 text-[9px]">{{ cardFilterLabel(card) }}</span><span class="rounded border border-line-2 px-1.5 py-0.5 text-[9px]">{{ autoRouteSelectionLabel(card.latestRoute) }}</span></div>
+                        <div class="flex flex-wrap items-center gap-2"><strong class="text-ink-2">{{ cardWorkflowName(card) || nodeTitle(card) }}</strong><span v-if="cardWorkflowName(card)" class="font-mono text-ink-4">节点 {{ nodeTitle(card) }}</span><span class="rounded border border-line-2 px-1.5 py-0.5 text-[9px]">{{ cardFilterLabel(card, override, binding) }}</span><span class="rounded border border-line-2 px-1.5 py-0.5 text-[9px]">{{ autoRouteSelectionLabel(card.latestRoute) }}</span></div>
                         <p class="mt-1">用途：{{ nodeUsage(card) }} <span class="text-ink-4">· 依据：{{ nodeEvidenceLabel(card) }}<span v-if="evidenceProvenance(card.evidenceRecord)"> · {{ evidenceProvenance(card.evidenceRecord) }}</span></span></p>
                       </div>
                     </div>
@@ -1368,12 +1376,12 @@ onBeforeUnmount(() => closeDescriptionDialog(false))
                     </div>
                   </details>
                   <div v-if="card.identityComplete" class="mt-2 space-y-2">
-                    <div v-if="nodeOverrideForObservation(card.latestRoute)" class="flex flex-wrap items-center justify-between gap-2 rounded border border-warning-tint-line bg-warning-tint px-2 py-1.5 text-warning-fg">
-                      <span>草稿已有独立规则：{{ targetTitle(nodeOverrideForObservation(card.latestRoute)) }} / {{ describeEffort(nodeOverrideForObservation(card.latestRoute).reasoning_effort) }}。可快捷更新；切换到职责会删除此身份的独立覆盖。<template v-if="isPathOnlyNodeIdentity(card.latestRoute) && nodeBindingForObservation(card.latestRoute)">更新 path-only 独立规则时也会替换并删除同身份职责绑定。</template></span>
-                      <button type="button" class="shrink-0 rounded border border-warning-tint-line bg-surface px-2 py-1 text-[10px] text-ink-2" @click="openNodeRuleEditor(nodeOverrideForObservation(card.latestRoute), nodeOverrideIndex(card.latestRoute))">编辑独立规则</button>
+                    <div v-if="override" class="flex flex-wrap items-center justify-between gap-2 rounded border border-warning-tint-line bg-warning-tint px-2 py-1.5 text-warning-fg">
+                      <span>草稿已有独立规则：{{ targetTitle(override) }} / {{ describeEffort(override.reasoning_effort) }}。可快捷更新；切换到职责会删除此身份的独立覆盖。<template v-if="pathOnly && binding">更新 path-only 独立规则时也会替换并删除同身份职责绑定。</template></span>
+                      <button type="button" class="shrink-0 rounded border border-warning-tint-line bg-surface px-2 py-1 text-[10px] text-ink-2" @click="openNodeRuleEditor(override, overrideIndex)">编辑独立规则</button>
                     </div>
                     <div class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
-                      <select :value="quickSelectionFor(card)" class="ui-control-h ui-control min-w-0 px-2 text-[10px] text-ink" @change="setQuickSelection(card, $event.target.value)">
+                      <select :value="selection" class="ui-control-h ui-control min-w-0 px-2 text-[10px] text-ink" @change="setQuickSelection(card, $event.target.value)">
                         <option value="">选择快捷规则目标</option>
                         <optgroup label="沿用职责配置并写入职责绑定">
                           <option v-for="option in quickDutyOptions" :key="option.value" :value="option.value" :disabled="option.disabled" :title="option.modelId">{{ option.label }}{{ option.disabled ? `（${option.reason}）` : '' }}</option>
@@ -1382,14 +1390,14 @@ onBeforeUnmount(() => closeDescriptionDialog(false))
                           <option v-for="option in quickTargetOptions" :key="option.id" :value="`target:${option.id}`" :disabled="option.disabled" :title="option.id">{{ option.label }} · {{ describeEffort(option.effort) }}{{ option.disabled ? '（默认等级不可用）' : '' }}</option>
                         </optgroup>
                       </select>
-                      <button type="button" class="rounded-md border border-line-2 bg-surface px-3 py-2 text-[10px] text-ink-2 disabled:cursor-not-allowed disabled:opacity-50" :disabled="!quickSelectionFor(card) || quickRuleValidationErrors(card.latestRoute, quickSelectionFor(card)).length > 0" @click="applyQuickRule(card)">{{ quickActionLabel(card) }}</button>
+                      <button type="button" class="rounded-md border border-line-2 bg-surface px-3 py-2 text-[10px] text-ink-2 disabled:cursor-not-allowed disabled:opacity-50" :disabled="!selection || errors.length > 0" @click="applyQuickRule(card)">{{ actionLabel }}</button>
                     </div>
-                    <template v-if="quickSelectionFor(card)">
-                      <p v-if="quickSelectionDetails(quickSelectionFor(card))?.kind === 'binding'" class="text-[10px]" :title="quickSelectionDetails(quickSelectionFor(card)).modelId">将写入职责绑定 {{ quickSelectionDetails(quickSelectionFor(card)).duty.label }}；目标与等级沿用当前职责配置：{{ quickSelectionDetails(quickSelectionFor(card)).targetLabel }} / {{ describeEffort(quickSelectionDetails(quickSelectionFor(card)).effort) }}。<span v-if="nodeOverrideForObservation(card.latestRoute)" class="text-warning-fg">提交后会删除同身份独立覆盖。</span></p>
-                      <p v-else-if="quickSelectionDetails(quickSelectionFor(card))?.kind === 'override'" class="text-[10px]" :title="quickSelectionDetails(quickSelectionFor(card)).modelId">{{ nodeOverrideForObservation(card.latestRoute) ? '将更新该身份已有独立规则' : '将添加独立节点规则' }}：{{ quickSelectionDetails(quickSelectionFor(card)).targetLabel }} / {{ describeEffort(quickSelectionDetails(quickSelectionFor(card)).effort) }}；等级取目标配置的默认值。<span v-if="isPathOnlyNodeIdentity(card.latestRoute) && nodeBindingForObservation(card.latestRoute)" class="text-warning-fg">应用时会替换并删除同身份职责绑定。</span><span v-else-if="nodeBindingForObservation(card.latestRoute)" class="text-warning-fg">完整三元组下保留职责绑定，由独立规则优先。</span></p>
-                      <p v-if="quickRuleValidationErrors(card.latestRoute, quickSelectionFor(card)).length" class="text-danger" role="alert">{{ quickRuleValidationErrors(card.latestRoute, quickSelectionFor(card)).join('；') }}</p>
+                    <template v-if="selection">
+                      <p v-if="details?.kind === 'binding'" class="text-[10px]" :title="details.modelId">将写入职责绑定 {{ details.duty.label }}；目标与等级沿用当前职责配置：{{ details.targetLabel }} / {{ describeEffort(details.effort) }}。<span v-if="override" class="text-warning-fg">提交后会删除同身份独立覆盖。</span></p>
+                      <p v-else-if="details?.kind === 'override'" class="text-[10px]" :title="details.modelId">{{ override ? '将更新该身份已有独立规则' : '将添加独立节点规则' }}：{{ details.targetLabel }} / {{ describeEffort(details.effort) }}；等级取目标配置的默认值。<span v-if="pathOnly && binding" class="text-warning-fg">应用时会替换并删除同身份职责绑定。</span><span v-else-if="binding" class="text-warning-fg">完整三元组下保留职责绑定，由独立规则优先。</span></p>
+                      <p v-if="errors.length" class="text-danger" role="alert">{{ errors.join('；') }}</p>
                     </template>
-                    <p v-if="nodeBindingForObservation(card.latestRoute)" class="text-[9px] text-ink-4">当前草稿已有职责绑定 {{ nodeBindingForObservation(card.latestRoute).duty }}；<template v-if="isPathOnlyNodeIdentity(card.latestRoute)">选择独立目标后会替换并删除此绑定。</template><template v-else>完整三元组下由独立规则优先，绑定仍保留。</template></p>
+                    <p v-if="binding" class="text-[9px] text-ink-4">当前草稿已有职责绑定 {{ binding.duty }}；<template v-if="pathOnly">选择独立目标后会替换并删除此绑定。</template><template v-else>完整三元组下由独立规则优先，绑定仍保留。</template></p>
                   </div>
                   <div v-else class="mt-2 rounded border border-warning-tint-line bg-warning-tint px-2 py-1.5 text-warning-fg">
                     <p>存在节点线索，但节点标识不完整，不能创建节点绑定或独立规则。</p>

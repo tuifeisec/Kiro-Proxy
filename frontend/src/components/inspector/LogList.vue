@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import IconCopy from '../icons/IconCopy.vue'
 import IconExport from '../icons/IconExport.vue'
 import { useCopy } from '../../composables/useCopy.js'
@@ -16,8 +16,7 @@ const props = defineProps({
 
 const emit = defineEmits(['select', 'filtered-count'])
 const listEl = ref(null)
-const checkedSet = ref(new Set())
-const allChecked = ref(false)
+const checkedSet = shallowRef(new Set())
 const scrollTop = ref(0)
 // 用户是否贴底（距底 < 80px）：贴底时新消息自动跟随拽底，上翻阅读时保持当前位置
 const pinnedToBottom = ref(true)
@@ -26,6 +25,7 @@ const ROW_HEIGHT = 41
 const OVERSCAN_ROWS = 12
 
 let resizeObserver = null
+let disposed = false
 
 const filtered = computed(() => {
   let list = props.messages
@@ -46,6 +46,7 @@ const filtered = computed(() => {
 })
 
 watch(filtered, (value) => emit('filtered-count', value.length), { immediate: true })
+const allChecked = computed(() => checkedSet.value.size > 0 && checkedSet.value.size === filtered.value.length)
 
 const BANNER_HEIGHT = 0
 
@@ -77,10 +78,9 @@ function handleScroll() {
 
 function resetSelection() {
   checkedSet.value = new Set()
-  allChecked.value = false
 }
 
-watch([() => props.messages.length, () => props.messages.at(-1)?.id], () => {
+watch(() => props.messages, () => {
   // 仅当用户仍贴底时才跟随新消息拽底；上翻阅读时不打断当前位置
   nextTick(() => {
     if (listEl.value && pinnedToBottom.value) {
@@ -88,10 +88,14 @@ watch([() => props.messages.length, () => props.messages.at(-1)?.id], () => {
       scrollTop.value = listEl.value.scrollTop
     }
   })
-  resetSelection()
+  if (checkedSet.value.size) {
+    const current = new Set(filtered.value)
+    const remaining = [...checkedSet.value].filter((message) => current.has(message))
+    if (remaining.length !== checkedSet.value.size) checkedSet.value = new Set(remaining)
+  }
 })
 
-watch(() => `${props.filter.search}|${props.filter.level}|${props.filter.includeDetail}`, () => {
+watch([() => props.filter.search, () => props.filter.level, () => props.filter.includeDetail], () => {
   resetSelection()
   nextTick(() => {
     if (listEl.value) {
@@ -101,6 +105,14 @@ watch(() => `${props.filter.search}|${props.filter.level}|${props.filter.include
   })
 })
 
+watch(listEl, (el, previous) => {
+  if (previous) resizeObserver?.unobserve(previous)
+  if (el) resizeObserver?.observe(el)
+  else pinnedToBottom.value = true
+  scrollTop.value = el?.scrollTop || 0
+  updateViewport()
+}, { flush: 'post' })
+
 onMounted(() => {
   updateViewport()
   resizeObserver = new ResizeObserver(updateViewport)
@@ -108,17 +120,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   resizeObserver?.disconnect()
 })
 
 function toggleAll() {
-  if (allChecked.value) {
-    checkedSet.value = new Set()
-    allChecked.value = false
-  } else {
-    checkedSet.value = new Set(filtered.value)
-    allChecked.value = filtered.value.length > 0
-  }
+  checkedSet.value = new Set(allChecked.value ? [] : filtered.value)
 }
 
 function toggleItem(msg) {
@@ -129,7 +136,6 @@ function toggleItem(msg) {
     s.add(msg)
   }
   checkedSet.value = s
-  allChecked.value = s.size === filtered.value.length && filtered.value.length > 0
 }
 
 function cancelSelection() {
@@ -139,7 +145,7 @@ function cancelSelection() {
 async function copySelected() {
   const items = filtered.value.filter(m => checkedSet.value.has(m))
   const ok = await copy(JSON.stringify(items, null, 2))
-  if (!ok) {
+  if (!ok && !disposed) {
     showToast('复制失败：无法访问剪贴板', { tone: 'error' })
   }
 }

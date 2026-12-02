@@ -18,13 +18,17 @@ const { copied: copiedAll, copy: copyAllText } = useCopy()
 
 const copyFailed = ref('')
 let copyFailedTimer = null
+let disposed = false
 
-onScopeDispose(() => clearTimeout(copyFailedTimer))
+onScopeDispose(() => {
+  disposed = true
+  clearTimeout(copyFailedTimer)
+})
 
 async function copyContent(text, label, copyFn) {
   copyFailed.value = ''
   const ok = await copyFn(text)
-  if (!ok) {
+  if (!ok && !disposed) {
     copyFailed.value = label
     clearTimeout(copyFailedTimer)
     copyFailedTimer = setTimeout(() => { copyFailed.value = '' }, 1800)

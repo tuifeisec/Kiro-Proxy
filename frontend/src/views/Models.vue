@@ -54,6 +54,7 @@ const deletingModel = ref(false)
 const deleteError = ref('')
 const errorMessage = ref('')
 const searchText = ref('')
+const searchInput = ref(null)
 const providerFilter = ref('all')
 const statusFilter = ref('all')
 const hidePrivateInfo = ref(false)
@@ -236,11 +237,13 @@ function stopGroupHealthRefresh() {
   groupHealthRefreshTimer = null
 }
 
+function refreshVisibleGroupHealth() {
+  if (!document.hidden && activeView.value === 'groups') loadGroupHealth({ silent: true })
+}
+
 function startGroupHealthRefresh() {
   if (groupHealthRefreshTimer !== null) return
-  groupHealthRefreshTimer = window.setInterval(() => {
-    if (activeView.value === 'groups') loadGroupHealth({ silent: true })
-  }, GROUP_HEALTH_REFRESH_INTERVAL_MS)
+  groupHealthRefreshTimer = window.setInterval(refreshVisibleGroupHealth, GROUP_HEALTH_REFRESH_INTERVAL_MS)
 }
 
 async function refreshCurrentView() {
@@ -435,11 +438,12 @@ onMounted(() => {
   loadModels()
   loadGroups()
   window.addEventListener('keydown', onGlobalKeydown)
+  document.addEventListener('visibilitychange', refreshVisibleGroupHealth)
 })
 
 // Ctrl/Cmd+K 聚焦搜索框（工具栏徽章承诺的快捷键）
 function onGlobalKeydown(e) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+  if (activeView.value === 'models' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     searchInput.value?.focus()
   }
@@ -447,7 +451,7 @@ function onGlobalKeydown(e) {
 
 watch(activeView, (view) => {
   if (view === 'groups') {
-    loadGroupHealth({ silent: true })
+    refreshVisibleGroupHealth()
     startGroupHealthRefresh()
     return
   }
@@ -457,6 +461,7 @@ watch(activeView, (view) => {
 onBeforeUnmount(() => {
   stopGroupHealthRefresh()
   window.removeEventListener('keydown', onGlobalKeydown)
+  document.removeEventListener('visibilitychange', refreshVisibleGroupHealth)
 })
 </script>
 

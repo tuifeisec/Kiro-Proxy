@@ -5,16 +5,20 @@ const DEFAULT_TIMEOUT_MS = 30000
 
 export async function request(path, options = {}) {
   const { signal, timeout = DEFAULT_TIMEOUT_MS, ...init } = options
+  const effectiveSignal = signal ?? AbortSignal.timeout(timeout)
   let res
+  let data
   try {
-    res = await fetch(path, { ...init, signal: signal ?? AbortSignal.timeout(timeout) })
+    res = await fetch(path, { ...init, signal: effectiveSignal })
+    // 空响应体（如 204、空字符串）或非 JSON 响应返回 null，由调用方按业务契约处理
+    data = await res.json().catch((e) => {
+      if (effectiveSignal.aborted) throw e
+      return null
+    })
   } catch (e) {
-    // AbortSignal.timeout 触发的中断在不同浏览器表现为 TimeoutError 或 AbortError
-    if (e?.name === 'AbortError' || e?.name === 'TimeoutError') throw new Error('请求超时')
+    if (signal == null && effectiveSignal.aborted) throw new Error('请求超时')
     throw e
   }
-  // 空响应体（如 204、空字符串）或非 JSON 响应返回 null，由调用方按业务契约处理
-  const data = await res.json().catch(() => null)
   if (!res.ok || data?.error) {
     throw new Error(data?.error || `HTTP ${res.status}`)
   }

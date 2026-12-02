@@ -66,8 +66,10 @@ function cacheWrite(row) {
 }
 
 function resetSelectedDate() {
+  selectSeq++
   selectedDate.value = ''
   selectedDateLogs.value = []
+  logsLoading.value = false
   logsError.value = ''
 }
 
@@ -93,6 +95,7 @@ async function refresh() {
   refreshInFlight = true
   try {
     await load(startDate.value, endDate.value)
+    if (disposed) return
     // 刷新成功后选中日期可能已不在新范围内（如自定义范围被改变、该日期数据消失），清理脱节的选择，与列表保持一致。
     if (!error.value && selectedDate.value
       && !rows.value.some((row) => row.date === selectedDate.value)) {
@@ -121,14 +124,14 @@ async function selectDate(date) {
   try {
     const data = await getLogsByDate(date, 200)
     // 过期响应直接丢弃，避免旧请求覆盖最后点击日期的数据。
-    if (seq !== selectSeq) return
+    if (disposed || seq !== selectSeq) return
     selectedDateLogs.value = data.items || []
   } catch (e) {
-    if (seq !== selectSeq) return
+    if (disposed || seq !== selectSeq) return
     logsError.value = e.message || String(e)
   } finally {
     // 过期请求不复位 loading，由最新请求负责。
-    if (seq === selectSeq) logsLoading.value = false
+    if (!disposed && seq === selectSeq) logsLoading.value = false
   }
 }
 
