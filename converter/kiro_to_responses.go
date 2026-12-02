@@ -167,12 +167,14 @@ func kiroToResponses(conv *ParsedConversation, targetModel string, reasoningEffo
 
 	// 相同模型、静态 system 和 tools 复用同一个 key，提高跨会话的缓存路由命中率。
 	// 构建 input 数组（带缓存优化）
-	input := buildResponsesInputCacheOptimized(conv)
+	var input []ReqInput
 	if continuation {
 		withoutSystem := *conv
 		withoutSystem.SystemText = ""
 		input = buildResponsesInputCacheOptimized(&withoutSystem)
 		req.Instructions = conv.SystemText
+	} else {
+		input = buildResponsesInputCacheOptimized(conv)
 	}
 	if stateless {
 		input = statelessResponsesInput(input)
