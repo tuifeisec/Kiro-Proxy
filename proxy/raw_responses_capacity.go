@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -257,10 +258,59 @@ func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecisi
 			hasCapacity = true
 		}
 		if hasCapacity {
-			return rawResponsesProbeReplay
+			if !complete {
+				return rawResponsesProbeHold
+			}
+			if rawResponsesUniqueJSONFields(f.data) {
+				return rawResponsesProbeReplay
+			}
 		}
 	}
 	return rawResponsesProbeCommit
+}
+
+// Inspect the original JSON before replay because struct decoding can hide earlier fields.
+func rawResponsesUniqueJSONFields(data []byte) bool {
+	decoder := stdjson.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if !readRawResponsesUniqueJSONValue(decoder) {
+		return false
+	}
+	_, err := decoder.Token()
+	return err == io.EOF
+}
+
+func readRawResponsesUniqueJSONValue(decoder *stdjson.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	switch token {
+	case stdjson.Delim('{'):
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			key, err := decoder.Token()
+			name, ok := key.(string)
+			if err != nil || !ok {
+				return false
+			}
+			name = strings.ToLower(name) // Match the struct decoder's case-insensitive lookup.
+			if _, exists := seen[name]; exists || !readRawResponsesUniqueJSONValue(decoder) {
+				return false
+			}
+			seen[name] = struct{}{}
+		}
+	case stdjson.Delim('['):
+		for decoder.More() {
+			if !readRawResponsesUniqueJSONValue(decoder) {
+				return false
+			}
+		}
+	default:
+		return true
+	}
+	_, err = decoder.Token()
+	return err == nil
 }
 
 func (e rawResponsesCapacityError) isCapacity() bool {

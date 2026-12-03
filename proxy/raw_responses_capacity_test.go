@@ -39,6 +39,9 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 	const paddedNestedStatus = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\" failed \",\"error\":{\"code\":\"slow_down\"}}}\r\r"
 	const failedRootID = "data: {\"type\":\"error\",\"id\":\"resp_accepted\",\"status\":\"failed\",\"code\":\"slow_down\"}\n\n"
 	const failedNestedID = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_accepted\",\"status\":\"failed\",\"error\":{\"code\":\"slow_down\"}}}\r\r"
+	const duplicateRootStatus = "data: {\"type\":\"error\",\"status\":\"in_progress\",\"status\":\"failed\",\"code\":\"slow_down\"}\n\n"
+	const duplicateNestedStatus = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"in_progress\",\"STATUS\":\"failed\",\"error\":{\"code\":\"slow_down\"}}}\r\r"
+	const duplicateType = `data: {"type":"response.created","ty\u0070e":"response.failed","response":{"error":{"code":"slow_down"}}}` + "\r\n\r\n"
 	const createdWithoutData = "event: response.created\n\n"
 	const comment = ": keepalive\r\n\r\n"
 	const conflictingStatus = "data: {\"type\":\"error\",\"status\":429,\"status_code\":503,\"code\":\"slow_down\"}\n\n"
@@ -73,6 +76,9 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 		{"padded nested status", []string{paddedNestedStatus}, paddedNestedStatus},
 		{"failure with root ID", []string{failedRootID}, failedRootID},
 		{"failure with response ID", []string{failedNestedID}, failedNestedID},
+		{"duplicate root status", []string{duplicateRootStatus}, duplicateRootStatus},
+		{"duplicate nested status", []string{duplicateNestedStatus}, duplicateNestedStatus},
+		{"duplicate type", []string{duplicateType}, duplicateType},
 		{"conflicting wrapped statuses", []string{conflictingStatus}, conflictingStatus},
 		{"generic server_error", []string{created + generic}, created + generic},
 		{"quota with capacity words", []string{quota}, quota},
