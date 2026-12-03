@@ -35,6 +35,12 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 	const rateLimitFlat = "data: {\"type\":\"error\",\"code\":\"rate_limit\"}\n\n"
 	const malformedRootStatus = "data: {\"type\":\"error\",\"status\":false,\"code\":\"slow_down\"}\n\n"
 	const malformedNestedStatus = "data: {\"type\":\"response.failed\",\"response\":{\"status\":null,\"error\":{\"code\":\"slow_down\"}}}\n\n"
+	const paddedRootStatus = "data: {\"type\":\"error\",\"status\":\" failed \",\"code\":\"slow_down\"}\n\n"
+	const paddedNestedStatus = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\" failed \",\"error\":{\"code\":\"slow_down\"}}}\r\r"
+	const failedRootID = "data: {\"type\":\"error\",\"id\":\"resp_accepted\",\"status\":\"failed\",\"code\":\"slow_down\"}\n\n"
+	const failedNestedID = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_accepted\",\"status\":\"failed\",\"error\":{\"code\":\"slow_down\"}}}\r\r"
+	const createdWithoutData = "event: response.created\n\n"
+	const comment = ": keepalive\r\n\r\n"
 	const conflictingStatus = "data: {\"type\":\"error\",\"status\":429,\"status_code\":503,\"code\":\"slow_down\"}\n\n"
 	const projectedStatus = "data: {\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"server_error\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n"
 	const jsonFailed = `{"id":"resp_json_failed","status":"failed","error":{"code":"server_error"}}`
@@ -50,7 +56,9 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 	}{
 		{"flat LF", []string{flat, completed}, completed},
 		{"top level multiline CRLF", []string{top, completed}, completed},
-		{"nested after created CR", []string{created + nested, completed}, completed},
+		{"nested after created CR", []string{created + nested}, created + nested},
+		{"created event without data commits", []string{createdWithoutData + nested}, createdWithoutData + nested},
+		{"explicit capacity after keepalive", []string{comment + nested, completed}, completed},
 		{"created with response ID commits", []string{createdID + nested}, createdID + nested},
 		{"created with accepted status commits", []string{accepted + nested}, accepted + nested},
 		{"created response object commits", []string{createdObject + nested}, createdObject + nested},
@@ -61,6 +69,10 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 		{"explicit rate_limit", []string{rateLimitFlat, completed}, completed},
 		{"malformed root status", []string{malformedRootStatus}, malformedRootStatus},
 		{"malformed nested status", []string{malformedNestedStatus}, malformedNestedStatus},
+		{"padded root status", []string{paddedRootStatus}, paddedRootStatus},
+		{"padded nested status", []string{paddedNestedStatus}, paddedNestedStatus},
+		{"failure with root ID", []string{failedRootID}, failedRootID},
+		{"failure with response ID", []string{failedNestedID}, failedNestedID},
 		{"conflicting wrapped statuses", []string{conflictingStatus}, conflictingStatus},
 		{"generic server_error", []string{created + generic}, created + generic},
 		{"quota with capacity words", []string{quota}, quota},
@@ -287,7 +299,7 @@ func TestRawResponsesCapacityRetryBudget(t *testing.T) {
 }
 
 func TestRawResponsesCapacityGraceHandsOffPendingRead(t *testing.T) {
-	const prefix = "data: {\"type\":\"response.created\"}\r\n\r\n"
+	const prefix = ": keepalive\r\n\r\n"
 	const late = "data: {\"type\":\"error\",\"code\":\"slow_down\"}\n\n"
 	for _, name := range []string{"late failure", "close", "cancel while probing"} {
 		t.Run(name, func(t *testing.T) {

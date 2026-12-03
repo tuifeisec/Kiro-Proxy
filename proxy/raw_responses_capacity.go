@@ -173,13 +173,15 @@ type rawResponsesCapacityError struct {
 
 func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecision {
 	if f.data == nil {
+		if f.event != "" && f.event != "message" {
+			return rawResponsesProbeCommit
+		}
 		return rawResponsesProbeHold
 	}
 	var payload struct {
 		rawResponsesCapacityError
 		Error      *rawResponsesCapacityError `json:"error"`
 		ID         json.RawMessage            `json:"id"`
-		Object     json.RawMessage            `json:"object"`
 		Status     json.RawMessage            `json:"status"`
 		StatusCode json.RawMessage            `json:"status_code"`
 		Output     []json.RawMessage          `json:"output"`
@@ -188,7 +190,6 @@ func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecisi
 		Delta      json.RawMessage            `json:"delta"`
 		Response   struct {
 			ID     json.RawMessage            `json:"id"`
-			Object json.RawMessage            `json:"object"`
 			Status json.RawMessage            `json:"status"`
 			Error  *rawResponsesCapacityError `json:"error"`
 			Output []json.RawMessage          `json:"output"`
@@ -211,24 +212,22 @@ func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecisi
 		return rawResponsesProbeCommit
 	}
 	switch event {
-	case "response.created":
-		if payload.Error == nil && payload.Response.Error == nil && payload.Code == "" &&
-			len(payload.ID)+len(payload.Response.ID)+len(payload.Object)+len(payload.Response.Object)+len(payload.StatusCode) == 0 &&
-			len(payload.Status)+len(payload.Response.Status) == 0 {
-			return rawResponsesProbeHold
-		}
-	case "":
-		if payload.Error == nil && compatString(payload.Response.Status) != "failed" && compatString(payload.Status) != "failed" {
+	case "", "response.failed", "error", "response.error":
+		if len(payload.ID)+len(payload.Response.ID) != 0 {
 			return rawResponsesProbeCommit
 		}
-		fallthrough
-	case "response.failed", "error", "response.error":
-		if len(payload.Response.Status) != 0 && compatString(payload.Response.Status) != "failed" {
+		var rootStatus, nestedStatus string
+		_ = json.Unmarshal(payload.Status, &rootStatus)
+		_ = json.Unmarshal(payload.Response.Status, &nestedStatus)
+		if event == "" && payload.Error == nil && rootStatus != "failed" && nestedStatus != "failed" {
+			return rawResponsesProbeCommit
+		}
+		if len(payload.Response.Status) != 0 && nestedStatus != "failed" {
 			return rawResponsesProbeCommit
 		}
 		// A gateway error envelope can carry the numeric HTTP status alongside the Responses event.
 		status := string(bytes.TrimSpace(payload.Status))
-		if status != "" && status != "429" && status != "503" && compatString(payload.Status) != "failed" {
+		if status != "" && status != "429" && status != "503" && rootStatus != "failed" {
 			return rawResponsesProbeCommit
 		}
 		statusCode := string(bytes.TrimSpace(payload.StatusCode))
