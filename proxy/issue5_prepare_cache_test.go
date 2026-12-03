@@ -23,6 +23,7 @@ func TestIssue5ChatUsageExactFieldSemantics(t *testing.T) {
 		{"duplicate differing case", `"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7},"Usage":{"prompt_tokens":9}`, 7, false},
 		{"escaped exact key", `"choices":[{"delta":{},"finish_reason":"stop"}],"\u0075sage":{"prompt_tokens":11}`, 11, false},
 		{"zero", `"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}`, 0, true},
+		{"null usage", `"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null`, 0, false},
 		{"malformed usage", `"choices":[{"delta":{},"finish_reason":"stop"}],"usage":"bad"`, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
