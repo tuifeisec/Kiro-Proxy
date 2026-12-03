@@ -192,6 +192,7 @@ func TestAutoGroupRaw200FailureNeverReplaysAnotherMember(t *testing.T) {
 		readErr    error
 	}{
 		{name: "failed", data: "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":2}}}\n\n"},
+		{name: "explicit capacity failure", data: "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n"},
 		{name: "empty"},
 		{name: "incomplete", data: "data: {\"type\":\"response.incomplete\"}\n\n"},
 		{name: "missing terminal", data: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"},

@@ -1538,16 +1538,28 @@ func (f *Forwarder) sendWithRetry(ctx context.Context, url string, body []byte, 
 }
 
 func (f *Forwarder) sendWithRetryBudget(ctx context.Context, url string, body []byte, m *store.Model, logger *TrafficLogger, sessionID string, usage *requestUsageRecorder, retryBudget time.Duration) (*http.Response, error) {
-	return f.sendWithRetryBudgetPolicy(ctx, url, body, m, logger, sessionID, usage, retryBudget, false)
+	return f.sendWithRetryBudgetPolicy(ctx, url, body, m, logger, sessionID, usage, retryBudget, false, nil)
 }
 
-// raw sender 不预读流；配置驱动的 Chat 转换在响应 finalize 阶段惰性进行。
-// 认证与发送重放保护仍复用同一实现。
-func (f *Forwarder) sendRawResponsesWithRetryBudget(ctx context.Context, url string, body []byte, m *store.Model, logger *TrafficLogger, sessionID string, usage *requestUsageRecorder, retryBudget time.Duration) (*http.Response, error) {
-	return f.sendWithRetryBudgetPolicy(ctx, url, body, m, logger, sessionID, usage, retryBudget, true)
+// 配置驱动的 Chat 转换在响应 finalize 阶段惰性进行。
+func (f *Forwarder) sendRawResponsesWithRetryBudget(ctx context.Context, url string, body []byte, m *store.Model, logger *TrafficLogger, sessionID string, usage *requestUsageRecorder, retryBudget time.Duration, allowCapacityRetry *bool) (*http.Response, error) {
+	return f.sendWithRetryBudgetPolicy(ctx, url, body, m, logger, sessionID, usage, retryBudget, true, allowCapacityRetry)
 }
 
-func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, body []byte, m *store.Model, logger *TrafficLogger, sessionID string, usage *requestUsageRecorder, retryBudget time.Duration, preserveRawResponse bool) (*http.Response, error) {
+func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, body []byte, m *store.Model, logger *TrafficLogger, sessionID string, usage *requestUsageRecorder, retryBudget time.Duration, preserveRawResponse bool, allowCapacityRetry *bool) (result *http.Response, resultErr error) {
+	var capacityFallback *http.Response
+	if allowCapacityRetry != nil && *allowCapacityRetry {
+		defer func() {
+			if capacityFallback == nil {
+				return
+			}
+			if result == nil && ctx.Err() == nil {
+				result, resultErr = capacityFallback, nil
+				return
+			}
+			_ = capacityFallback.Body.Close()
+		}()
+	}
 	operation := upstreamRequestOperationFromContext(ctx)
 	if operation == nil {
 		operation = newUpstreamRequestOperation()
@@ -1578,7 +1590,7 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 				logger.WarnWithMeta("openai_chat", fmt.Sprintf("重试 %d/%d，等待 %v", attempt, maxRetries, delay), LogMeta{
 					Model: statsModelID(m), Metadata: map[string]interface{}{"trace_id": traceID, "retry_index": attempt},
 				})
-			} else {
+			} else if logger != nil {
 				logger.Warn("forwarder", fmt.Sprintf("重试 %d/%d，等待 %v", attempt, maxRetries, delay))
 			}
 			select {
@@ -1620,14 +1632,14 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 				logger.ErrorWithMeta("openai_chat", fmt.Sprintf("请求失败 (attempt %d): %v", attempt, err), LogMeta{
 					Model: statsModelID(m), Metadata: map[string]interface{}{"trace_id": traceID, "attempt": attemptNumber},
 				})
-			} else {
+			} else if logger != nil {
 				loggedErr := err
 				if preserveRawResponse {
 					loggedErr = redactRawResponsesEndpointError(err, url)
 				}
 				logger.Error("forwarder", fmt.Sprintf("请求失败 (attempt %d): %v", attempt, loggedErr))
 			}
-			if errors.Is(err, errResponsesReplayUnsafe) {
+			if capacityFallback != nil || errors.Is(err, errResponsesReplayUnsafe) {
 				return nil, err
 			}
 			transportRetries++
@@ -1643,7 +1655,7 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 			cancelAttempt()
 		}
 
-		if shouldRetryUpstreamStatusForRequest(resp.StatusCode, responsesLike, attemptState) && attempt < maxRetries {
+		if capacityFallback == nil && shouldRetryUpstreamStatusForRequest(resp.StatusCode, responsesLike, attemptState) && attempt < maxRetries {
 			if chatRequest {
 				info, definitive, inspectErr := inspectOpenAIChatRetryError(resp)
 				metadata := openAIChatErrorMetadata(info, traceID, attemptNumber)
@@ -1681,7 +1693,25 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 		if chatRequest {
 			observeOpenAIChatResponse(resp, logger, m, traceID, attemptNumber, body)
 		}
-		if !preserveRawResponse && shouldProbeSSEPrecommit(resp, body, m, url) {
+		if allowCapacityRetry != nil && *allowCapacityRetry && attempt < maxRetries && time.Until(deadline) > transportRetryDelay &&
+			resp.Body != nil && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isSSEResponse(resp) &&
+			(resp.Header.Get("Content-Encoding") == "" || strings.EqualFold(resp.Header.Get("Content-Encoding"), "identity")) && budgetTimer.Stop() {
+			capacity := probeRawResponsesCapacity(attemptCtx, resp, min(rawResponsesCapacityGrace, time.Until(deadline)-transportRetryDelay))
+			if ctx.Err() != nil {
+				_ = resp.Body.Close()
+				return nil, ctx.Err()
+			}
+			if capacity && time.Until(deadline) > transportRetryDelay {
+				*allowCapacityRetry = false
+				capacityFallback = resp
+				nextRetryDelay = transportRetryDelay
+				if logger != nil {
+					logger.Warn("forwarder", "原生 Responses 收到明确的早期容量拒绝，使用同一配置重试一次")
+				}
+				continue
+			}
+			return resp, nil
+		} else if !preserveRawResponse && shouldProbeSSEPrecommit(resp, body, m, url) {
 			probeErr := probeSSEPrecommit(attemptCtx, resp, m.Provider, url, time.Until(deadline), 0)
 			if probeErr != nil {
 				usage.rememberProbeFailure(m, probeErr)

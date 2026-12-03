@@ -136,12 +136,15 @@ func (f *Forwarder) ForwardRawResponses(req *http.Request, pre *Preflight, route
 		sessionID = pre.ConversationID
 	}
 	sendStarted := time.Now()
-	resp, err := f.sendRawResponsesWithRetryBudget(req.Context(), upstreamURL, upstreamBody, model, logger, sessionID, usage, singleModelFirstByteTimeout)
+	manualNative := pre.Protocol == "kiro-runtime-responses" && route.AutoMode == "" && compatProtocol == compatProtocolResponses
+	allowCapacityRetry := manualNative
+	resp, err := f.sendRawResponsesWithRetryBudget(req.Context(), upstreamURL, upstreamBody, model, logger, sessionID, usage, singleModelFirstByteTimeout, &allowCapacityRetry)
 	if err == nil {
 		resp, err = compat.retry(resp, upstreamBody, compatSender{
+			deferSSELearning: manualNative,
 			send: func(updated []byte) (*http.Response, error) {
 				budget, _ := remainingProtocolRetryBudget(singleModelFirstByteTimeout, sendStarted)
-				return f.sendRawResponsesWithRetryBudget(req.Context(), upstreamURL, updated, model, logger, sessionID, usage, budget)
+				return f.sendRawResponsesWithRetryBudget(req.Context(), upstreamURL, updated, model, logger, sessionID, usage, budget, &allowCapacityRetry)
 			},
 			budget: func() bool {
 				_, available := remainingProtocolRetryBudget(singleModelFirstByteTimeout, sendStarted)
@@ -160,7 +163,15 @@ func (f *Forwarder) ForwardRawResponses(req *http.Request, pre *Preflight, route
 		usage.finish(http.StatusBadGateway, localCompatUsage{}, "raw Responses upstream returned no response")
 		return nil, fmt.Errorf("raw Responses upstream returned no response")
 	}
-	return f.finalizeRawResponses(req.Context(), resp, usage, model, upstreamURL, lease, nil, f.contentLatencyHook(usage, model, singleModelFirstByteTimeout))
+	var onOutcome func(converter.StreamOutcome)
+	if manualNative && len(compat.pending) > 0 {
+		onOutcome = func(outcome converter.StreamOutcome) {
+			if outcome == converter.StreamOutcomeCompleted {
+				compat.commit()
+			}
+		}
+	}
+	return f.finalizeRawResponses(req.Context(), resp, usage, model, upstreamURL, lease, onOutcome, f.contentLatencyHook(usage, model, singleModelFirstByteTimeout))
 }
 
 func rawResponsesCandidateURL(model *store.Model) (string, error) {
@@ -857,6 +868,20 @@ func (b *rawResponsesUsageBody) finish(readErr error) {
 		if stopContext != nil {
 			stopContext()
 		}
+		if b.onOutcome != nil {
+			outcome := converter.StreamOutcomeCompleted
+			switch {
+			case observedFailure || b.status >= http.StatusBadRequest:
+				outcome = converter.StreamOutcomeUpstreamProtocolFailure
+			case clientCanceled:
+				outcome = converter.StreamOutcomeClientCanceled
+			case errorMessage == "raw Responses stream ended without a terminal event":
+				outcome = converter.StreamOutcomeMissingTerminal
+			case errorMessage != "":
+				outcome = converter.StreamOutcomeReadFailure
+			}
+			b.onOutcome(outcome)
+		}
 		if b.usage != nil {
 			b.usage.finish(b.status, usage, errorMessage)
 		}
@@ -871,20 +896,6 @@ func (b *rawResponsesUsageBody) finish(readErr error) {
 		}
 		if b.lease != nil {
 			b.lease.release()
-		}
-		if b.onOutcome != nil {
-			outcome := converter.StreamOutcomeCompleted
-			switch {
-			case observedFailure || b.status >= http.StatusBadRequest:
-				outcome = converter.StreamOutcomeUpstreamProtocolFailure
-			case clientCanceled:
-				outcome = converter.StreamOutcomeClientCanceled
-			case errorMessage == "raw Responses stream ended without a terminal event":
-				outcome = converter.StreamOutcomeMissingTerminal
-			case errorMessage != "":
-				outcome = converter.StreamOutcomeReadFailure
-			}
-			b.onOutcome(outcome)
 		}
 	})
 }
