@@ -76,7 +76,7 @@ func TestKiroRawResponsesContextUsageDecodeGuard(t *testing.T) {
 		want    bool
 	}{
 		{name: "plain delta", payload: `{"type":"response.output_text.delta","delta":"ok"}`, want: false},
-		{name: "escaped delta falls back", payload: `{"type":"response.output_text.delta","delta":"ok\\n"}`, want: true},
+		{name: "escaped delta stays on fast path", payload: `{"type":"response.output_text.delta","delta":"ok\\n"}`, want: false},
 		{name: "completed terminal", payload: `{"type":"response.completed","response":{}}`, want: true},
 		{name: "escaped terminal falls back", payload: `{"type":"response\u002ecompleted","response":{}}`, want: true},
 		{name: "incomplete terminal with whitespace", payload: `{"type": "response.incomplete","response":{}}`, want: true},

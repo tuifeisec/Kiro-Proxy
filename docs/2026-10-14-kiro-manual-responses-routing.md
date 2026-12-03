@@ -32,7 +32,7 @@ Chat 响应转换复用现有适配器，并保证各工具的参数事件不交
 
 流和 JSON 均把 Chat 的 `length`、`content_filter` 分别转换为 Responses `incomplete` 的 `max_output_tokens`、`content_filter`，保留部分内容及实际 usage，工具项也标记为 incomplete。本地 raw 用量及模型组不能记为成功或建立成功亲和性。
 
-配置 Anthropic 上游时，助手历史的文本数组保留为文本块，system 和 developer 文本数组拼入 system，同批连续工具结果放入一条 user 消息，缺失或非对象的工具参数以空对象发送。转换流跳过 SSE 的 `id`、`retry` 及 `x-vendor: value` 等扩展字段，畸形的 SSE 行和事件数据仍返回协议错误。Anthropic 的流式 `max_tokens` 使用 `response.incomplete`，并给出 `max_output_tokens` 原因。
+配置 Anthropic 上游时，助手历史的文本数组保留为文本块，system 和 developer 文本数组拼入 system。相邻的 user 内容合并为一条消息，同轮 `tool_result` 块放在文本和图像前，组内保持原有顺序。缺失或非对象的工具参数以空对象发送。转换流跳过 SSE 的 `id`、`retry` 及 `x-vendor: value` 等扩展字段，畸形的 SSE 行和事件数据仍返回协议错误。Anthropic 的流式 `max_tokens` 使用 `response.incomplete`，并给出 `max_output_tokens` 原因。
 
 请求仍须携带完整数组 input；非空 `previous_response_id` 和顶层 `conversation` 引用保持不支持，不能删除引用后继续发送。不增加其他厂商的协议转换或服务端会话迁移。
 

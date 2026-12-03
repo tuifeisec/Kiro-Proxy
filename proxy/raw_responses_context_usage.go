@@ -114,7 +114,7 @@ func (b *rawResponsesContextUsageBody) readSSE() ([]byte, error) {
 }
 
 func kiroContextUsageNeedsJSON(payload []byte) bool {
-	if bytes.IndexByte(payload, '\\') >= 0 {
+	if bytes.Contains(payload, []byte(`\u`)) {
 		return true
 	}
 	return bytes.Contains(payload, []byte("response.completed")) ||

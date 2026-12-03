@@ -59,24 +59,51 @@ func prepareRawResponsesAnthropicBody(body []byte, pre *Preflight, model *store.
 	// 推理 item 先挂起，附着到紧随其后的 assistant 内容最前面。
 	var pendingThinking []interface{}
 	var skipped reasoningSkipCounts
+	messageBlocks := func(content interface{}) []interface{} {
+		if text, ok := content.(string); ok {
+			if text == "" {
+				return nil
+			}
+			return []interface{}{map[string]interface{}{"type": "text", "text": text}}
+		}
+		if blocks, ok := content.([]interface{}); ok {
+			return blocks
+		}
+		return []interface{}{map[string]interface{}{"type": "text", "text": content}}
+	}
 	appendUser := func(content interface{}) {
 		skipped.Orphaned += len(pendingThinking)
 		pendingThinking = nil
+		if last := len(anthropicMessages) - 1; last >= 0 && anthropicMessages[last]["role"] == "user" {
+			blocks := messageBlocks(anthropicMessages[last]["content"])
+			incoming := messageBlocks(content)
+			if len(blocks) == 0 && len(incoming) == 0 {
+				return
+			}
+			anthropicMessages[last]["content"] = append(blocks, incoming...)
+			return
+		}
 		anthropicMessages = append(anthropicMessages, map[string]interface{}{"role": "user", "content": content})
 	}
 	appendToolResult := func(callID string, content interface{}) {
 		block := map[string]interface{}{"type": "tool_result", "tool_use_id": callID, "content": content}
 		if last := len(anthropicMessages) - 1; last >= 0 && anthropicMessages[last]["role"] == "user" {
-			blocks, _ := anthropicMessages[last]["content"].([]interface{})
-			if len(blocks) > 0 {
-				previous, _ := blocks[len(blocks)-1].(map[string]interface{})
-				if previous["type"] == "tool_result" {
-					skipped.Orphaned += len(pendingThinking)
-					pendingThinking = nil
-					anthropicMessages[last]["content"] = append(blocks, block)
-					return
+			blocks := messageBlocks(anthropicMessages[last]["content"])
+			index := 0
+			for index < len(blocks) {
+				previous, _ := blocks[index].(map[string]interface{})
+				if previous["type"] != "tool_result" {
+					break
 				}
+				index++
 			}
+			skipped.Orphaned += len(pendingThinking)
+			pendingThinking = nil
+			blocks = append(blocks, nil)
+			copy(blocks[index+1:], blocks[index:])
+			blocks[index] = block
+			anthropicMessages[last]["content"] = blocks
+			return
 		}
 		appendUser([]interface{}{block})
 	}

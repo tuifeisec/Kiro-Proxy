@@ -274,6 +274,12 @@ func normalizeRawResponsesToolParametersRoot(root map[string]json.RawMessage, ch
 	if !exists || len(rawTools) == 0 {
 		return false, nil
 	}
+	if encoded, changed, ok := rawResponsesToolCacheGet(rawTools, chat); ok {
+		if changed {
+			root["tools"] = append(json.RawMessage(nil), encoded...)
+		}
+		return changed, nil
+	}
 	var tools []json.RawMessage
 	if err := json.Unmarshal(rawTools, &tools); err != nil || tools == nil {
 		return false, nil
@@ -281,6 +287,10 @@ func normalizeRawResponsesToolParametersRoot(root map[string]json.RawMessage, ch
 	normalized := make([]json.RawMessage, len(tools))
 	changed := false
 	for i, rawTool := range tools {
+		if !chat && !bytes.Contains(rawTool, []byte(`run_workflow`)) && !bytes.Contains(rawTool, []byte(`\u`)) {
+			normalized[i] = rawTool
+			continue
+		}
 		var tool map[string]json.RawMessage
 		if err := json.Unmarshal(rawTool, &tool); err != nil || tool == nil {
 			normalized[i] = rawTool
@@ -340,12 +350,14 @@ func normalizeRawResponsesToolParametersRoot(root map[string]json.RawMessage, ch
 		changed = true
 	}
 	if !changed {
+		rawResponsesToolCachePut(rawTools, nil, chat, false)
 		return false, nil
 	}
 	encodedTools, err := json.Marshal(normalized)
 	if err != nil {
 		return false, fmt.Errorf("encode normalized raw Responses tools: %w", err)
 	}
+	rawResponsesToolCachePut(rawTools, encodedTools, chat, true)
 	root["tools"] = encodedTools
 	return true, nil
 }

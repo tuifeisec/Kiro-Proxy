@@ -1,16 +1,20 @@
 package converter
 
 import (
-	json "github.com/goccy/go-json"
+	"crypto/sha256"
+	"encoding/binary"
 	"sync"
 	"time"
 	"unsafe"
+
+	json "github.com/goccy/go-json"
 )
 
 // ToolCache 返回只读转换结果。字节预算统计保留数据，不代表进程 RSS。
 type ToolCache struct {
 	mu       sync.Mutex
 	items    map[string]*toolCacheEntry
+	rawKeys  map[[sha256.Size]byte]*toolCacheEntry
 	loading  map[string]*toolCacheFlight
 	stats    ToolCacheStats
 	maxBytes int64
@@ -26,6 +30,8 @@ type toolCacheEntry struct {
 	bytes               int64
 	providerHash        string
 	report              ToolConversionReport
+	rawKey              [sha256.Size]byte
+	hasRawKey           bool
 }
 
 type toolCacheFlight struct {
@@ -73,6 +79,9 @@ func (c *ToolCache) initLocked() {
 	if c.loading == nil {
 		c.loading = make(map[string]*toolCacheFlight)
 	}
+	if c.rawKeys == nil {
+		c.rawKeys = make(map[[sha256.Size]byte]*toolCacheEntry)
+	}
 	if c.maxBytes <= 0 {
 		c.maxBytes = maxToolCacheBytes
 	}
@@ -98,7 +107,7 @@ func (c *ToolCache) GetOpenAIWithHash(hash string, raw []json.RawMessage) ([]Ope
 
 // GetOpenAIResponsesWithHash 使用独立精确身份，防止旧 OpenAI 缓存的数字合并。
 func (c *ToolCache) GetOpenAIResponsesWithHash(raw []json.RawMessage) ([]OpenAITool, string) {
-	e := c.get(openAIResponsesToolCacheProvider, hashOpenAIResponsesRawTools(raw), raw)
+	e := c.getOpenAIResponses(raw)
 	return e.openai, e.providerHash
 }
 
@@ -127,8 +136,54 @@ func CachedOpenAIChatToolAudit(hash string, raw []json.RawMessage) (string, Tool
 // CachedOpenAIResponsesToolAudit 使用 OpenAI Responses 实际出站的工具定义。
 func CachedOpenAIResponsesToolAudit(_ string, raw []json.RawMessage) (string, ToolConversionReport) {
 	// 原 ToolsHash 使用浮点数规范化，不能用来区分精确的 Responses schema。
-	e := globalToolCache.get(openAIResponsesToolCacheProvider, hashOpenAIResponsesRawTools(raw), raw)
+	e := globalToolCache.getOpenAIResponses(raw)
 	return e.providerHash, e.report
+}
+
+func (c *ToolCache) getOpenAIResponses(raw []json.RawMessage) *toolCacheEntry {
+	if len(raw) == 0 {
+		return &toolCacheEntry{}
+	}
+	h := sha256.New()
+	var size [8]byte
+	for _, tool := range raw {
+		binary.LittleEndian.PutUint64(size[:], uint64(len(tool)))
+		_, _ = h.Write(size[:])
+		_, _ = h.Write(tool)
+	}
+	var rawKey [sha256.Size]byte
+	h.Sum(rawKey[:0])
+
+	c.mu.Lock()
+	c.initLocked()
+	now := c.now()
+	c.evictLocked(now)
+	if e := c.rawKeys[rawKey]; e != nil {
+		e.lastUsed = now
+		c.stats.Hits++
+		c.mu.Unlock()
+		return e
+	}
+	c.mu.Unlock()
+
+	canonical := hashOpenAIResponsesRawTools(raw)
+	e := c.get(openAIResponsesToolCacheProvider, canonical, raw)
+	c.mu.Lock()
+	aliasBytes := int64(sha256.Size) + int64(unsafe.Sizeof(e))
+	if c.items[openAIResponsesToolCacheProvider+":"+canonical] == e && (e.hasRawKey || c.stats.RetainedBytes+aliasBytes <= c.maxBytes) {
+		if e.hasRawKey {
+			delete(c.rawKeys, e.rawKey)
+		} else {
+			// 原始摘要索引也计入预算，不因索引挤掉已有条目。
+			e.bytes += aliasBytes
+			c.stats.RetainedBytes += aliasBytes
+		}
+		e.rawKey, e.hasRawKey = rawKey, true
+		c.rawKeys[rawKey] = e
+		c.evictLocked(c.now())
+	}
+	c.mu.Unlock()
+	return e
 }
 
 func (c *ToolCache) GetAnthropic(hash string, raw []json.RawMessage) []AnthropicTool {
@@ -195,6 +250,9 @@ func (c *ToolCache) get(provider, hash string, raw []json.RawMessage) *toolCache
 func (c *ToolCache) evictLocked(now time.Time) {
 	remove := func(key string, e *toolCacheEntry) {
 		delete(c.items, key)
+		if e.hasRawKey {
+			delete(c.rawKeys, e.rawKey)
+		}
 		c.stats.RetainedBytes -= e.bytes
 		c.stats.Evictions++
 	}

@@ -48,6 +48,56 @@ func TestPrepareRawResponsesAnthropicBodyMapsHistory(t *testing.T) {
 	}
 }
 
+func TestPrepareRawResponsesAnthropicBodyMergesUserAfterToolResult(t *testing.T) {
+	body := []byte(`{"input":[{"role":"user","content":"start"},{"type":"function_call","call_id":"tool-1","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"tool-1","output":"prior result"},{"role":"user","content":"continue"}]}`)
+	prepared, err := prepareRawResponsesAnthropicBody(body, nil, rawResponsesTestModel("https://example.test", "anthropic", "/messages"))
+	if err != nil {
+		t.Fatalf("prepare Anthropic request: %v", err)
+	}
+	var request struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(prepared, &request); err != nil {
+		t.Fatalf("decode prepared request: %v", err)
+	}
+	if len(request.Messages) != 3 || request.Messages[0].Role != "user" || request.Messages[1].Role != "assistant" || request.Messages[2].Role != "user" {
+		t.Fatalf("expected alternating roles, got %#v", request.Messages)
+	}
+	var content []interface{}
+	if err := json.Unmarshal(request.Messages[2].Content, &content); err != nil || len(content) != 2 {
+		t.Fatalf("expected tool result and follow-up text in one user message, got %s: %v", request.Messages[2].Content, err)
+	}
+	toolResult, _ := content[0].(map[string]interface{})
+	textBlock, _ := content[1].(map[string]interface{})
+	if toolResult["type"] != "tool_result" || textBlock["type"] != "text" || textBlock["text"] != "continue" {
+		t.Fatalf("unexpected merged user content: %#v", content)
+	}
+}
+
+func TestPrepareRawResponsesAnthropicBodyMergesAdjacentUsers(t *testing.T) {
+	tests := []struct{ name, input, want string }{
+		{"strings", `[{"role":"user","content":"one"},{"role":"user","content":"two"}]`, `"messages":[{"content":[{"text":"one","type":"text"},{"text":"two","type":"text"}],"role":"user"}]`},
+		{"empty follow-up", `[{"type":"function_call","call_id":"a","name":"one","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"result"},{"role":"user","content":""},{"role":"user","content":"continue"}]`, `{"content":[{"content":"result","tool_use_id":"a","type":"tool_result"},{"text":"continue","type":"text"}],"role":"user"}`},
+		{"empty first user", `[{"role":"user","content":""},{"role":"user","content":"continue"}]`, `"messages":[{"content":[{"text":"continue","type":"text"}],"role":"user"}]`},
+		{"two empty users", `[{"role":"user","content":""},{"role":"user","content":""}]`, `"messages":[{"content":"","role":"user"}]`},
+		{"single empty user unchanged", `[{"role":"user","content":""}]`, `"messages":[{"content":"","role":"user"}]`},
+		{"image and result order", `[{"type":"function_call","call_id":"a","name":"one","arguments":"{}"},{"type":"function_call","call_id":"b","name":"two","arguments":"{}"},{"type":"function_call_output","call_id":"b","output":"second"},{"type":"function_call_output","call_id":"a","output":"first"},{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,abc"},{"type":"input_text","text":"next"}]}]`, `{"content":[{"content":"second","tool_use_id":"b","type":"tool_result"},{"content":"first","tool_use_id":"a","type":"tool_result"},{"source":{"data":"abc","media_type":"image/png","type":"base64"},"type":"image"},{"text":"next","type":"text"}],"role":"user"}`},
+		{"late results before text", `[{"type":"function_call","call_id":"a","name":"one","arguments":"{}"},{"type":"function_call","call_id":"b","name":"two","arguments":"{}"},{"role":"user","content":"next"},{"type":"function_call_output","call_id":"b","output":"second"},{"type":"function_call_output","call_id":"a","output":"first"}]`, `{"content":[{"content":"second","tool_use_id":"b","type":"tool_result"},{"content":"first","tool_use_id":"a","type":"tool_result"},{"text":"next","type":"text"}],"role":"user"}`},
+		{"single user unchanged", `[{"role":"user","content":"hello"}]`, `"messages":[{"content":"hello","role":"user"}]`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, err := prepareRawResponsesAnthropicBody([]byte(`{"input":`+tc.input+`}`), nil, rawResponsesTestModel("https://example.test", "anthropic", "/messages"))
+			if err != nil || !strings.Contains(string(prepared), tc.want) {
+				t.Fatalf("expected %s in %s, err=%v", tc.want, prepared, err)
+			}
+		})
+	}
+}
+
 func TestCopyAnthropicStreamAsResponsesAcceptsExtensions(t *testing.T) {
 	stream := "id: 1\nretry: 1000\nx-vendor: opaque\nx-empty\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\"}}\n\n" +
 		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\"}}\n\n" +

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"strings"
 
 	"kiro-proxy/converter"
@@ -12,11 +13,32 @@ import (
 // response bytes. Diagnostic values are allowlisted; upstream messages may
 // contain prompts or credentials and must never enter request_usage.
 func observeRawResponsesTerminal(eventType string, data []byte, usage *localCompatUsage, failureSeen bool) (terminal, failure bool, diagnostic string) {
+	if eventType != "response.completed" && eventType != "response.incomplete" &&
+		eventType != "response.failed" && eventType != "response.error" && eventType != "error" &&
+		!bytes.Contains(data, []byte("completed")) &&
+		!bytes.Contains(data, []byte("incomplete")) &&
+		!bytes.Contains(data, []byte("failed")) &&
+		!bytes.Contains(data, []byte("error")) &&
+		!bytes.Contains(data, []byte(`"usage"`)) &&
+		!bytes.Contains(data, []byte(`\u`)) && !rawResponsesHasFoldedError(data) {
+		return false, false, ""
+	}
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(data, &payload) != nil {
 		return false, false, ""
 	}
 	return observeRawResponsesTerminalPayload(eventType, payload, usage, failureSeen)
+}
+
+func rawResponsesHasFoldedError(data []byte) bool {
+	for i, ch := range data {
+		if ch == '"' {
+			if end := bytes.IndexByte(data[i+1:], '"'); end >= 0 && bytes.EqualFold(data[i+1:i+1+end], []byte("error")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func observeRawResponsesTerminalPayload(eventType string, payload map[string]json.RawMessage, usage *localCompatUsage, failureSeen bool) (terminal, failure bool, diagnostic string) {

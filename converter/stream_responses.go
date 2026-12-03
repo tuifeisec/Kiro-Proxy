@@ -93,6 +93,10 @@ type responsesToolDelta struct {
 	Arguments string `json:"arguments"`
 }
 
+var responsesStreamReaderPool = sync.Pool{New: func() any {
+	return bufio.NewReaderSize(nil, 64*1024)
+}}
+
 func NewResponsesStreamConverter(source io.ReadCloser, modelID string, maxTokens int, inputPrice, outputPrice, cacheInputPrice, cacheOutputPrice, rateMultiplier float64) *ResponsesStreamConverter {
 	pr, pw := io.Pipe()
 	c := &ResponsesStreamConverter{
@@ -234,7 +238,12 @@ func (c *ResponsesStreamConverter) process(source io.ReadCloser) {
 		}
 	}()
 
-	reader := bufio.NewReaderSize(source, 64*1024)
+	reader := responsesStreamReaderPool.Get().(*bufio.Reader)
+	reader.Reset(source)
+	defer func() {
+		reader.Reset(nil)
+		responsesStreamReaderPool.Put(reader)
+	}()
 	if !c.write(InitialResponseFrame("")) {
 		return
 	}
@@ -386,7 +395,8 @@ func (c *ResponsesStreamConverter) handleEvent(eventType, data string, observed 
 	// Typed deltas without terminal or usage fields can use their existing decoder.
 	if eventType == "" || eventType == "message" || eventType == "response.completed" || responsesFailureEvent(eventType) ||
 		(strings.HasPrefix(data, "{") && (strings.Contains(data, "error") || strings.Contains(data, "failed") ||
-			strings.Contains(data, "complete") || strings.Contains(data, `"usage"`) || strings.Contains(data, `\`))) {
+			strings.Contains(data, "complete") || strings.Contains(data, `"usage"`) || strings.Contains(data, `\u`) ||
+			(strings.Contains(data, `\`) && responsesHasFoldedEnvelopeField(data)))) {
 		var pending bool
 		eventType, pending = c.observeEnvelope(eventType, data, observed)
 		if !pending {
@@ -670,6 +680,20 @@ func (c *ResponsesStreamConverter) handleEvent(eventType, data string, observed 
 		}
 
 	}
+}
+
+func responsesHasFoldedEnvelopeField(data string) bool {
+	for i := 0; i < len(data); i++ {
+		if data[i] == '"' {
+			if end := strings.IndexByte(data[i+1:], '"'); end >= 0 {
+				field := data[i+1 : i+1+end]
+				if strings.EqualFold(field, "usage") || strings.EqualFold(field, "error") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // findTool 仅在事件没有标识时使用唯一活跃工具。

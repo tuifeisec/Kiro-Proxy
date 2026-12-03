@@ -133,6 +133,15 @@ func ensureResponsesPromptCacheKeyRoot(root map[string]json.RawMessage, model st
 			return key, false, nil
 		}
 	}
+	cacheKey := promptCacheKeyCacheKeyFor(root, strings.ToLower(strings.TrimSpace(model)))
+	if key, ok := promptCacheKeyCacheGet(cacheKey); ok {
+		encoded, err := json.Marshal(key)
+		if err != nil {
+			return "", false, err
+		}
+		root["prompt_cache_key"] = encoded
+		return key, true, nil
+	}
 
 	// Only stable request parts participate in the generated namespace. The
 	// current user input must stay outside this key so later turns can reuse
@@ -156,6 +165,7 @@ func ensureResponsesPromptCacheKeyRoot(root map[string]json.RawMessage, model st
 	}
 	sum := sha256.Sum256(canonical)
 	key := "kiro-local-v2-" + hex.EncodeToString(sum[:16])
+	promptCacheKeyCachePut(cacheKey, key)
 	encoded, err := json.Marshal(key)
 	if err != nil {
 		return "", false, err
@@ -630,6 +640,59 @@ func responsesUsage(usage localCompatUsage, status string) map[string]interface{
 	}
 }
 
+type chatUsageKeyKind uint8
+
+const (
+	chatUsageKeyMissing chatUsageKeyKind = iota
+	chatUsageKeyExact
+	chatUsageKeyUnsafe
+)
+
+// The chunk has already been decoded. Ambiguous keys must retain the map
+// decoder's exact-key semantics, which differ from struct field matching.
+func scanChatUsageKey(data []byte) chatUsageKeyKind {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return chatUsageKeyUnsafe
+	}
+	kind := chatUsageKeyMissing
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '"' {
+			continue
+		}
+		start := i + 1
+		escaped := false
+		for i++; i < len(trimmed) && trimmed[i] != '"'; i++ {
+			if trimmed[i] == '\\' {
+				escaped = true
+				i++
+			}
+		}
+		if i >= len(trimmed) {
+			return chatUsageKeyUnsafe
+		}
+		end := i
+		j := i + 1
+		for j < len(trimmed) && (trimmed[j] == ' ' || trimmed[j] == '\n' || trimmed[j] == '\r' || trimmed[j] == '\t') {
+			j++
+		}
+		if j >= len(trimmed) || trimmed[j] != ':' {
+			continue
+		}
+		if escaped {
+			return chatUsageKeyUnsafe
+		}
+		key := trimmed[start:end]
+		if bytes.EqualFold(key, []byte("usage")) {
+			if !bytes.Equal(key, []byte("usage")) || kind != chatUsageKeyMissing {
+				return chatUsageKeyUnsafe
+			}
+			kind = chatUsageKeyExact
+		}
+	}
+	return kind
+}
+
 func copyChatStreamAsResponses(w http.ResponseWriter, body io.Reader) (localCompatUsage, error) {
 	usage, _, _, err := copyChatStreamAsResponsesWithState(context.Background(), w, body)
 	return usage, err
@@ -756,7 +819,12 @@ func copyChatStreamAsResponsesWithState(ctx context.Context, w http.ResponseWrit
 			}
 			return usage, responseID, nil, err
 		}
-		mergeLocalCompatUsage(&usage, localCompatChat, []byte(data))
+		switch scanChatUsageKey([]byte(data)) {
+		case chatUsageKeyExact:
+			usage.MergeJSON(chunk.Usage)
+		case chatUsageKeyUnsafe:
+			mergeLocalCompatUsage(&usage, localCompatChat, []byte(data))
+		}
 		if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != "" && incompleteErr == nil {
 			terminalSeen = true
 			finishReason = chunk.Choices[0].FinishReason
