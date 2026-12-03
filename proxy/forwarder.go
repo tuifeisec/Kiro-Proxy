@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -1740,6 +1741,23 @@ func (f *Forwarder) sendWithRetryBudgetPolicy(ctx context.Context, url string, b
 				continue
 			}
 			attemptState.mark(upstreamEventSeen)
+		}
+		if capacityFallback != nil && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isSSEResponse(resp) {
+			if resp.Body == nil {
+				budgetTimer.Stop()
+				return nil, io.EOF
+			}
+			// Reuse the attempt deadline and leave the first byte and any read error in the reader.
+			reader := bufio.NewReaderSize(resp.Body, 1)
+			if _, err := reader.Peek(1); err != nil {
+				budgetTimer.Stop()
+				_ = resp.Body.Close()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, err
+			}
+			resp.Body = &prefixedReadCloser{reader: reader, closer: resp.Body}
 		}
 		if !budgetTimer.Stop() {
 			if resp.Body != nil {

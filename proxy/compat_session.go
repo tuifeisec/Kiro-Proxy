@@ -20,9 +20,9 @@ type compatFinding struct {
 
 // compatSender 是兼容重试的发送方：send 发送改写后的 body，budget 返回剩余重试预算是否可用。
 type compatSender struct {
-	send             func(body []byte) (*http.Response, error)
-	budget           func() bool
-	deferSSELearning bool
+	send          func(body []byte) (*http.Response, error)
+	budget        func() bool
+	deferLearning bool
 }
 
 // compatSession 管理单个上游请求的兼容改写：发送前应用已学形态；遇到可识别的 400/422
@@ -113,7 +113,7 @@ func (s *compatSession) retry(resp *http.Response, body []byte, sender compatSen
 		}
 		resp = next
 	}
-	if !sender.deferSSELearning || !isSSEResponse(resp) || resp.StatusCode >= http.StatusBadRequest {
+	if !sender.deferLearning || resp == nil || resp.StatusCode >= http.StatusBadRequest {
 		s.finish(resp)
 	}
 	return resp, nil

@@ -177,14 +177,19 @@ func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecisi
 	}
 	var payload struct {
 		rawResponsesCapacityError
-		Error    *rawResponsesCapacityError `json:"error"`
-		Status   json.RawMessage            `json:"status"`
-		Output   []json.RawMessage          `json:"output"`
-		Item     json.RawMessage            `json:"item"`
-		Part     json.RawMessage            `json:"part"`
-		Delta    json.RawMessage            `json:"delta"`
-		Response struct {
-			Status string                     `json:"status"`
+		Error      *rawResponsesCapacityError `json:"error"`
+		ID         json.RawMessage            `json:"id"`
+		Object     json.RawMessage            `json:"object"`
+		Status     json.RawMessage            `json:"status"`
+		StatusCode json.RawMessage            `json:"status_code"`
+		Output     []json.RawMessage          `json:"output"`
+		Item       json.RawMessage            `json:"item"`
+		Part       json.RawMessage            `json:"part"`
+		Delta      json.RawMessage            `json:"delta"`
+		Response   struct {
+			ID     json.RawMessage            `json:"id"`
+			Object json.RawMessage            `json:"object"`
+			Status json.RawMessage            `json:"status"`
 			Error  *rawResponsesCapacityError `json:"error"`
 			Output []json.RawMessage          `json:"output"`
 		} `json:"response"`
@@ -205,21 +210,34 @@ func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecisi
 		rawJSONNonEmpty(payload.Part) || rawJSONNonEmpty(payload.Delta) {
 		return rawResponsesProbeCommit
 	}
-	var status string // status may also be the numeric HTTP status of a wrapped error.
-	_ = json.Unmarshal(payload.Status, &status)
 	switch event {
-	case "response.created", "response.in_progress", "response.queued":
+	case "response.created":
 		if payload.Error == nil && payload.Response.Error == nil && payload.Code == "" &&
-			isResponsesProgressStatus(status) && isResponsesProgressStatus(payload.Response.Status) {
+			len(payload.ID)+len(payload.Response.ID)+len(payload.Object)+len(payload.Response.Object)+len(payload.StatusCode) == 0 &&
+			len(payload.Status)+len(payload.Response.Status) == 0 {
 			return rawResponsesProbeHold
 		}
 	case "":
-		if payload.Error == nil && payload.Response.Status != "failed" && status != "failed" {
+		if payload.Error == nil && compatString(payload.Response.Status) != "failed" && compatString(payload.Status) != "failed" {
 			return rawResponsesProbeCommit
 		}
 		fallthrough
 	case "response.failed", "error", "response.error":
-		if (status != "" && status != "failed") || (payload.Response.Status != "" && payload.Response.Status != "failed") {
+		if len(payload.Response.Status) != 0 && compatString(payload.Response.Status) != "failed" {
+			return rawResponsesProbeCommit
+		}
+		// A gateway error envelope can carry the numeric HTTP status alongside the Responses event.
+		status := string(bytes.TrimSpace(payload.Status))
+		if status != "" && status != "429" && status != "503" && compatString(payload.Status) != "failed" {
+			return rawResponsesProbeCommit
+		}
+		statusCode := string(bytes.TrimSpace(payload.StatusCode))
+		switch statusCode {
+		case "", "429", "503":
+		default:
+			return rawResponsesProbeCommit
+		}
+		if statusCode != "" && (status == "429" || status == "503") && statusCode != status {
 			return rawResponsesProbeCommit
 		}
 		hasCapacity := false
@@ -246,28 +264,25 @@ func (f *rawResponsesProbeFrame) classify(complete bool) rawResponsesProbeDecisi
 	return rawResponsesProbeCommit
 }
 
-func isResponsesProgressStatus(status string) bool {
-	return status == "" || status == "queued" || status == "in_progress"
-}
-
 func (e rawResponsesCapacityError) isCapacity() bool {
 	if e.Param != "" {
 		return false
 	}
 	typ := strings.ToLower(strings.TrimSpace(e.Type))
 	switch typ {
-	case "", "server_error", "service_unavailable_error", "invalid_request_error", "rate_limit_error", "server_is_overloaded", "slow_down":
+	case "", "server_error", "service_unavailable_error", "invalid_request_error", "rate_limit_error",
+		"rate_limit", "rate_limit_exceeded", "server_is_overloaded", "slow_down":
 	default:
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(e.Code)) {
-	case "server_is_overloaded", "slow_down":
+	case "server_is_overloaded", "slow_down", "rate_limit", "rate_limit_exceeded":
 		return true
 	case "", "server_error", "service_unavailable_error":
 	default:
 		return false
 	}
-	if typ == "server_is_overloaded" || typ == "slow_down" {
+	if typ == "server_is_overloaded" || typ == "slow_down" || typ == "rate_limit" || typ == "rate_limit_exceeded" {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(e.Message)) {

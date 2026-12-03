@@ -27,6 +27,19 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 	const quota = "data: {\"type\":\"error\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Selected model is at capacity\"}}\n\n"
 	const invalid = "data: {\"type\":\"response.incomplete\",\"response\":{\"error\":{\"code\":\"slow_down\"}}}\n\n"
 	const formatRefusal = `{"error":{"message":"developer is not one of ['system', 'assistant', 'user', 'tool', 'function']"}}`
+	const createdID = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_accepted\"}}\r\r"
+	const accepted = "data: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n"
+	const createdObject = "data: {\"type\":\"response.created\",\"response\":{\"object\":\"response\"}}\n\n"
+	const running = "data: {\"type\":\"response.in_progress\"}\n\n"
+	const rateLimit = "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"rate_limit_error\"}}\n\n"
+	const rateLimitFlat = "data: {\"type\":\"error\",\"code\":\"rate_limit\"}\n\n"
+	const malformedRootStatus = "data: {\"type\":\"error\",\"status\":false,\"code\":\"slow_down\"}\n\n"
+	const malformedNestedStatus = "data: {\"type\":\"response.failed\",\"response\":{\"status\":null,\"error\":{\"code\":\"slow_down\"}}}\n\n"
+	const conflictingStatus = "data: {\"type\":\"error\",\"status\":429,\"status_code\":503,\"code\":\"slow_down\"}\n\n"
+	const projectedStatus = "data: {\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"server_error\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n"
+	const jsonFailed = `{"id":"resp_json_failed","status":"failed","error":{"code":"server_error"}}`
+	const jsonCompleted = `{"id":"resp_json_ok","status":"completed","output":[]}`
+	const emptySSE = "fixture: empty SSE"
 	oldMode := GetProxyMode()
 	SetProxyMode(ModeForward)
 	t.Cleanup(func() { SetProxyMode(oldMode) })
@@ -38,7 +51,17 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 		{"flat LF", []string{flat, completed}, completed},
 		{"top level multiline CRLF", []string{top, completed}, completed},
 		{"nested after created CR", []string{created + nested, completed}, completed},
+		{"created with response ID commits", []string{createdID + nested}, createdID + nested},
+		{"created with accepted status commits", []string{accepted + nested}, accepted + nested},
+		{"created response object commits", []string{createdObject + nested}, createdObject + nested},
+		{"response in progress commits", []string{running + nested}, running + nested},
 		{"projected capacity", []string{projected, completed}, completed},
+		{"projected wrapped HTTP status", []string{projectedStatus, completed}, completed},
+		{"explicit rate_limit_exceeded", []string{rateLimit, completed}, completed},
+		{"explicit rate_limit", []string{rateLimitFlat, completed}, completed},
+		{"malformed root status", []string{malformedRootStatus}, malformedRootStatus},
+		{"malformed nested status", []string{malformedNestedStatus}, malformedNestedStatus},
+		{"conflicting wrapped statuses", []string{conflictingStatus}, conflictingStatus},
 		{"generic server_error", []string{created + generic}, created + generic},
 		{"quota with capacity words", []string{quota}, quota},
 		{"incomplete", []string{invalid}, invalid},
@@ -46,8 +69,11 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 		{"partial output in failure", []string{partial}, partial},
 		{"exhausted", []string{nested, "id: final\r" + projected}, "id: final\r" + projected},
 		{"retry loses connection", []string{nested, ""}, nested},
+		{"retry returns empty SSE", []string{nested, emptySSE}, nested},
 		{"compat rewrite does not renew capacity retry", []string{nested, formatRefusal, flat}, flat},
 		{"completed compat rewrite is learned", []string{formatRefusal, completed}, completed},
+		{"failed JSON compat rewrite is not learned", []string{formatRefusal, jsonFailed}, jsonFailed},
+		{"completed JSON compat rewrite is learned", []string{formatRefusal, jsonCompleted}, jsonCompleted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type wireRequest struct{ path, body, authorization, session, conversation, opencode string }
@@ -67,10 +93,16 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 				if wire == "" {
 					panic(http.ErrAbortHandler)
 				}
-				if wire == formatRefusal {
+				switch wire {
+				case formatRefusal:
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusBadRequest)
-				} else {
+				case jsonFailed, jsonCompleted:
+					w.Header().Set("Content-Type", "application/json")
+				case emptySSE:
+					w.Header().Set("Content-Type", "text/event-stream")
+					return
+				default:
 					w.Header().Set("Content-Type", "text/event-stream")
 				}
 				_, _ = io.WriteString(w, wire)
@@ -129,11 +161,90 @@ func TestManualRawResponsesCapacityRetry(t *testing.T) {
 			if res := send(); res.Code != http.StatusOK || res.Body.String() != completed || calls.Load() != int32(2+len(tc.wire)) {
 				t.Fatal("ordinary request after the fixture did not pass through in one attempt")
 			}
-			if rewritten.body != "" && tc.want == completed {
+			if rewritten.body != "" && (tc.want == completed || tc.want == jsonCompleted) {
 				baseline = rewritten
 			}
 			if got := <-observed; got != baseline {
 				t.Fatal("a failed stream changed later request bytes or a completed format rewrite was not learned")
+			}
+		})
+	}
+}
+
+func TestRawResponsesCapacityRetryStreamsBeforeSeparator(t *testing.T) {
+	const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"second attempt\"}\r"
+	var calls atomic.Int32
+	upstreamDone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if calls.Add(1) == 1 {
+			_, _ = io.WriteString(w, "data: {\"type\":\"error\",\"code\":\"slow_down\"}\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, delta)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(upstreamDone)
+	}))
+	defer upstream.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 900*time.Millisecond)
+	defer cancel()
+	f := NewForwarder(nil, nil)
+	model := rawResponsesTestModel(upstream.URL, "openai", "/responses")
+	allow := true
+	resp, err := f.sendRawResponsesWithRetryBudget(ctx, upstream.URL+"/responses", []byte(`{"stream":true}`), model, nil, "", nil, 2*time.Second, &allow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got := make([]byte, len(delta))
+	if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != delta || calls.Load() != 2 {
+		t.Fatalf("retry delta did not pass immediately: %q, %v, calls=%d", got, err, calls.Load())
+	}
+	cancel()
+	select {
+	case <-upstreamDone:
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not reach the retry")
+	}
+}
+
+func TestRawResponsesCapacityRetryFirstRead(t *testing.T) {
+	const failure = "id: original\r\nevent: error\r\ndata: {\"code\":\"slow_down\"}\r\n\r\n"
+	const partial = "data: partial"
+	readFailure := errors.New("scripted first read failure")
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"read error without bytes", ""},
+		{"read error with bytes", partial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := NewForwarder(nil, nil)
+			model, _ := autoGroupRawModels()
+			calls := 0
+			f.clients[""] = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return autoGroupMockResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(failure))), nil
+				}
+				body := newRawResponsesScriptBody([]byte(tc.data), readFailure, false)
+				return autoGroupMockResponse(r, http.StatusOK, &prefixedReadCloser{reader: iotest.DataErrReader(body), closer: body}), nil
+			})}
+			allow := true
+			resp, err := f.sendRawResponsesWithRetryBudget(t.Context(), "https://first.invalid/v1/responses", []byte(`{"stream":true}`), model, nil, "", nil, time.Second, &allow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			want, wantErr := tc.data, error(readFailure)
+			if tc.data == "" {
+				want, wantErr = failure, nil
+			}
+			if string(got) != want || !errors.Is(err, wantErr) || calls != 2 || allow {
+				t.Fatalf("wrong fallback or replay: wire=%q err=%v calls=%d allow=%t", got, err, calls, allow)
 			}
 		})
 	}

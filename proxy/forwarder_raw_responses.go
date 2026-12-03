@@ -141,7 +141,7 @@ func (f *Forwarder) ForwardRawResponses(req *http.Request, pre *Preflight, route
 	resp, err := f.sendRawResponsesWithRetryBudget(req.Context(), upstreamURL, upstreamBody, model, logger, sessionID, usage, singleModelFirstByteTimeout, &allowCapacityRetry)
 	if err == nil {
 		resp, err = compat.retry(resp, upstreamBody, compatSender{
-			deferSSELearning: manualNative,
+			deferLearning: manualNative,
 			send: func(updated []byte) (*http.Response, error) {
 				budget, _ := remainingProtocolRetryBudget(singleModelFirstByteTimeout, sendStarted)
 				return f.sendRawResponsesWithRetryBudget(req.Context(), upstreamURL, updated, model, logger, sessionID, usage, budget, &allowCapacityRetry)
