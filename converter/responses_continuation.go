@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"sync/atomic"
 
 	json "github.com/goccy/go-json"
 )
@@ -47,17 +48,36 @@ type ResponsesContinuationResult struct {
 
 // responsesRequestForContinuation 用于解析/修改 Responses 请求
 type responsesRequestForContinuation struct {
-	Model              string              `json:"model"`
-	Instructions       string              `json:"instructions,omitempty"`
-	Input              []json.RawMessage   `json:"input"`
-	Tools              []ReqTool           `json:"tools,omitempty"`
-	Reasoning          *OpenAIReasoning    `json:"reasoning,omitempty"`
-	Stream             bool                `json:"stream"`
-	Store              bool                `json:"store"`
-	PromptCacheKey     string              `json:"prompt_cache_key,omitempty"`
-	PromptCacheOpts    *PromptCacheOptions `json:"prompt_cache_options,omitempty"`
-	PreviousResponseID string              `json:"previous_response_id,omitempty"`
-	User               string              `json:"user,omitempty"`
+	Model              string                     `json:"model"`
+	Instructions       string                     `json:"instructions,omitempty"`
+	Input              []json.RawMessage          `json:"input"`
+	Tools              validatedContinuationTools `json:"tools,omitempty"`
+	Reasoning          *OpenAIReasoning           `json:"reasoning,omitempty"`
+	Stream             bool                       `json:"stream"`
+	Store              bool                       `json:"store"`
+	PromptCacheKey     string                     `json:"prompt_cache_key,omitempty"`
+	PromptCacheOpts    *PromptCacheOptions        `json:"prompt_cache_options,omitempty"`
+	PreviousResponseID string                     `json:"previous_response_id,omitempty"`
+	User               string                     `json:"user,omitempty"`
+}
+
+// validatedContinuationTools keeps the old typed validation while avoiding a
+// second []ReqTool allocation when the exact tools JSON repeats.
+type validatedContinuationTools []ReqTool
+
+var responsesContinuationToolsDigest atomic.Pointer[[sha256.Size]byte]
+
+func (*validatedContinuationTools) UnmarshalJSON(data []byte) error {
+	digest := sha256.Sum256(data)
+	if cached := responsesContinuationToolsDigest.Load(); cached != nil && *cached == digest {
+		return nil
+	}
+	var decoded []ReqTool
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	responsesContinuationToolsDigest.Store(&digest)
+	return nil
 }
 
 // ApplyResponsesContinuation 尝试对 Responses API 请求应用续传优化

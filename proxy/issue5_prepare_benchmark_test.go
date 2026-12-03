@@ -96,11 +96,12 @@ func TestIssue5PromptCacheWarmAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	warm := testing.AllocsPerRun(10, func() { delete(root, "prompt_cache_key"); _, _, _ = ensureResponsesPromptCacheKeyRoot(root, "warm") })
+	coldNamespace := t.TempDir()
 	n := 0
 	cold := testing.AllocsPerRun(10, func() {
 		delete(root, "prompt_cache_key")
 		n++
-		_, _, _ = ensureResponsesPromptCacheKeyRoot(root, fmt.Sprintf("cold-%d", n))
+		_, _, _ = ensureResponsesPromptCacheKeyRoot(root, fmt.Sprintf("%s-%d", coldNamespace, n))
 	})
 	if warm >= cold*0.7 {
 		t.Fatalf("warm allocations = %v, cold allocations = %v", warm, cold)

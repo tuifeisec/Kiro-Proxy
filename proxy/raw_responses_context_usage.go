@@ -43,7 +43,7 @@ func kiroRawContextUsageType(model *store.Model, resp *http.Response) string {
 func newKiroRawContextUsage(resp *http.Response, window int, wireType string, observe func([]byte)) *rawResponsesContextUsageBody {
 	body := &rawResponsesContextUsageBody{source: resp.Body, window: window, observe: observe}
 	if wireType == "text/event-stream" {
-		body.lines = bufio.NewReader(resp.Body)
+		body.lines = bufio.NewReaderSize(resp.Body, 32*1024)
 	}
 	resp.ContentLength = -1
 	for _, header := range []string{"Content-Length", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "ETag"} {
